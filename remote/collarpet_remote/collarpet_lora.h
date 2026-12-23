@@ -348,6 +348,12 @@ class ReplayGuard {
   Slot slots_[16];
 };
 
+// ---------------- Timing ----------------
+
+// Shortens a repeat time by a random 0-30 %. With identical fixed times two
+// radios that once send together keep doing so, and a radio that sends is deaf.
+inline uint32_t spreadMs(uint32_t ms, uint32_t randomValue) { return ms - randomValue % (ms * 3 / 10 + 1); }
+
 // ---------------- Airtime ----------------
 // 869.40-869.65 MHz allows 10 % per hour. The bucket refills at 8 % and holds
 // 60 s, so the worst hour is 348 s, below the 360 s limit.

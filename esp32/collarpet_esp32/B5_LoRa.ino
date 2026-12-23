@@ -15,7 +15,7 @@ static constexpr uint32_t LORA_BEACON_MS = 30000;
 static constexpr uint32_t LORA_BEACON_MIN_GAP_MS = 1500;
 static constexpr uint32_t LORA_STATE_MIN_GAP_MS = 5000;
 static constexpr uint32_t LORA_STATE_REFRESH_MS = 45000;
-static constexpr uint32_t LORA_REMOTE_STALE_MS = 90000;
+static constexpr uint32_t LORA_REMOTE_STALE_MS = 120000;
 static constexpr uint32_t LORA_STATUS_MS = 5000;
 static constexpr uint32_t LORA_RETRY_MS = 30000;
 static constexpr uint32_t LORA_RETRY_SLOW_MS = 300000;
@@ -51,6 +51,7 @@ uint8_t loraQueueCount = 0;
 bool loraBeaconDue = true;
 bool loraDiagDue = false;
 uint32_t loraLastBeaconMs = 0;
+uint32_t loraBeaconWaitMs = LORA_BEACON_MS;
 uint32_t loraLastStateMs = 0;
 String loraPetState;      // CP2|PET fields from the Pi
 String loraLastState;     // what the remotes were last told
@@ -297,7 +298,7 @@ void loraSendNext(uint32_t now) {
     return;
   }
 
-  if (now - loraLastBeaconMs >= LORA_BEACON_MS) loraBeaconDue = true;
+  if (now - loraLastBeaconMs >= loraBeaconWaitMs) loraBeaconDue = true;
   if (loraBeaconDue && (!loraLastBeaconMs || now - loraLastBeaconMs >= LORA_BEACON_MIN_GAP_MS)) {
     char packet[cplora::MAX_PACKET + 1];
     int remotes = loraRemoteCount();
@@ -306,6 +307,7 @@ void loraSendNext(uint32_t now) {
     if (loraTransmit(packet, 3000) != LORA_WAIT) {
       loraBeaconDue = false;
       loraLastBeaconMs = now;
+      loraBeaconWaitMs = cplora::spreadMs(LORA_BEACON_MS, esp_random());
     }
     return;
   }

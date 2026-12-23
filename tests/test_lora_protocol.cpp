@@ -159,6 +159,16 @@ int main() {
     printf("  worst hour of airtime: %.1f s of 360 s\n", worst / 1000.0);
     CHECK(worst <= 360000u && worst > 300000u);
   }
+  // Repeat times vary between 70 and 100 %.
+  uint32_t shortest = 30000, longest = 0;
+  for (uint32_t r = 0; r < 20000; ++r) {
+    uint32_t ms = spreadMs(30000, r);
+    if (ms < shortest) shortest = ms;
+    if (ms > longest) longest = ms;
+  }
+  CHECK(shortest == 21000 && longest == 30000);
+  CHECK(spreadMs(5000, 0xFFFFFFFFu) >= 3500 && spreadMs(5000, 0xFFFFFFFFu) <= 5000);
+
   AirtimeBudget low;
   CHECK(low.take(0, 50000) && !low.take(0, 600, 15000) && low.take(0, 600));
 

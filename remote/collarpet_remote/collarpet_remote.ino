@@ -15,7 +15,7 @@
 #include <Wire.h>
 #include "collarpet_lora.h"
 
-static const char *REMOTE_VERSION = "5.3.0";
+static const char *REMOTE_VERSION = "5.3.1";
 
 #define ENABLE_NEOPIXELS 1
 #define ENABLE_LOCAL_BH1750 0
@@ -100,6 +100,7 @@ volatile bool loraPacketReady = false;
 bool loraOK = false;
 uint32_t lastLoRaBeaconMs = 0;
 uint32_t lastLoRaQueryMs = 0;
+uint32_t loraTimerRandom = 0;  // new after every beacon or query
 uint32_t lastMasterSeenMs = 0;
 uint32_t loraTxSeq = 0;
 
@@ -1976,8 +1977,9 @@ void serviceLoRa() {
     uint32_t now = millis();
 
     if (remoteRole == ROLE_MASTER) {
-        if (now - lastLoRaBeaconMs >= LORA_MASTER_BEACON_MS) {
+        if (now - lastLoRaBeaconMs >= cplora::spreadMs(LORA_MASTER_BEACON_MS, loraTimerRandom)) {
             lastLoRaBeaconMs = now;
+            loraTimerRandom = esp_random();
             loraSend(masterBeaconPacket());
         }
     } else {
@@ -1993,8 +1995,10 @@ void serviceLoRa() {
             queueRedraw();
         }
 
-        if (now - lastLoRaQueryMs >= (remoteRole == ROLE_NODE ? LORA_KEEPALIVE_MS : LORA_QUERY_MS)) {
+        const uint32_t queryMs = remoteRole == ROLE_NODE ? LORA_KEEPALIVE_MS : LORA_QUERY_MS;
+        if (now - lastLoRaQueryMs >= cplora::spreadMs(queryMs, loraTimerRandom)) {
             lastLoRaQueryMs = now;
+            loraTimerRandom = esp_random();
             loraSend("CP1|QUERY|" + String(remoteId));
         }
 

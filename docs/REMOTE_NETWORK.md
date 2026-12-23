@@ -102,7 +102,7 @@ Fields are separated by `|`. IDs are the 12 hex digits of the chip's MAC address
 
 | Packet | Direction | Purpose |
 |---|---|---|
-| `CP1\|MASTER\|collar\|n\|COLLAR\|nonce\|K/O\|mac` | collar → all | Beacon every 30 s. The nonce is new on each boot; K = private key, O = open |
+| `CP1\|MASTER\|collar\|n\|COLLAR\|nonce\|K/O\|mac` | collar → all | Beacon every 21-30 s. The nonce is new on each boot; K = private key, O = open |
 | `CP1\|QUERY\|remote` | remote → collar | Search and keep-alive |
 | `CP3\|CMD\|collar\|remote\|seq\|command\|mac` | remote → collar | Signed command, up to 4 tries |
 | `CP3\|ACK\|collar\|remote\|seq\|status\|mac` | collar → remote | `OK`, `NOBRAIN` or `DENIED` |
@@ -155,11 +155,11 @@ Each remote can show its own number on the main screen and, larger, on the shutd
 
 ## Which remotes are there
 
-LoRa is always on, and every remote reports to the collar every 30 seconds. The collar tells all remotes the result, which the "Network" menu lists:
+LoRa is always on, and every remote reports to the collar every 21 to 30 seconds. The time is random, so that two radios never keep sending at the same moment. The collar tells all remotes the result, which the "Network" menu lists:
 
 | Menu | Meaning |
 |---|---|
-| here | Heard within the last 90 seconds |
+| here | Heard within the last 120 seconds |
 | LOST | Was here, then went silent: out of range, or its battery is empty |
 | switched off | Said goodbye before it was switched off |
 | not seen yet | Silent since the collar started |
