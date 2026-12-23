@@ -41,7 +41,7 @@
     CLEAR_DEVICES
     VU <level0-255> <peak0-255> <music_conf0-100>
     VU_OFF
-    VU_PALETTE AUTO|CLASSIC|OCEAN|SUNSET|PLASMA|MONO
+    VU_PALETTE AUTO|CLASSIC|OCEAN|SUNSET|PLASMA|MONO|FIRE|ICE|RAINBOW
     LORA_PET <CP2|PET fields>
     LORA_DIAG <version>,<BLE density>,<EF devices>
     LORA_REMOTES SHUTDOWN|REBOOT
@@ -160,12 +160,14 @@ static constexpr float RES_Bat_V_Bottom = 100000.0f;   // explicit numbered GPIO
 
 HardwareSerial GPSSerial(1);
 HardwareSerial PiSerial(2);
+// The wire that answers: the UART, or USB as the emergency replacement.
+Stream *piLink = &PiSerial;
 
 static constexpr uint32_t GPS_BAUD = 9600;
 static constexpr uint32_t PI_BAUD = 115200;
 
 // One source of truth for every banner/READY/HELLO packet.
-static constexpr const char *FIRMWARE_VERSION = "2.6";
+static constexpr const char *FIRMWARE_VERSION = "2.7";
 static constexpr const char *FIRMWARE_NAME = "CollarPet ESP32-S3 Controller";
 
 static constexpr uint8_t ADDR_DRV2605 = 0x5A;
@@ -192,7 +194,10 @@ enum VUPalette : uint8_t {
   VU_PALETTE_OCEAN,
   VU_PALETTE_SUNSET,
   VU_PALETTE_PLASMA,
-  VU_PALETTE_MONO
+  VU_PALETTE_MONO,
+  VU_PALETTE_FIRE,
+  VU_PALETTE_ICE,
+  VU_PALETTE_RAINBOW
 };
 
 VUPalette vuPalette = VU_PALETTE_AUTO;

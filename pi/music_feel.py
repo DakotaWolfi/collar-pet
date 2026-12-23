@@ -70,3 +70,63 @@ class MusicFeelTracker:
         }
 
 music_feel = MusicFeelTracker()
+
+
+# Movement vocabulary: state -> (seconds between poses, poses).
+# Tail positions are 1-7 and ear positions 2-5, with 4 in the middle.
+TAIL_MOVES = {
+    "CALM": (1.4, ((4, 4), (5, 5), (4, 4), (3, 3))),
+    "FLOWING": (0.9, ((2, 2), (4, 4), (6, 6), (4, 4))),
+    "BOUNCY": (0.4, ((3, 3), (4, 4), (5, 5), (4, 4))),
+    "PUNCHY": (0.0, ((2, 2), (6, 6))),
+    "ENERGETIC": (0.3, ((1, 1), (6, 6), (2, 2), (7, 7), (3, 3), (6, 6))),
+}
+EAR_MOVES = {
+    "CALM": (2.0, ((4, 4), (4, 5), (4, 4), (5, 4))),
+    "FLOWING": (1.2, ((4, 5), (3, 5), (5, 4), (5, 3))),
+    "BOUNCY": (0.4, ((3, 4), (4, 3))),
+    "PUNCHY": (0.0, ((3, 5), (5, 3), (2, 3), (3, 2))),
+    "ENERGETIC": (0.35, ((2, 5), (5, 2), (3, 3), (3, 5), (5, 3))),
+}
+REST = (4, 4)
+
+
+class GearDancer:
+    """Chooses the next pose. PUNCHY waits for hits, the others follow a rhythm."""
+    QUIET = 0.07
+    MIN_GAP = 0.2       # do not flood the Bluetooth link
+
+    def __init__(self, moves):
+        self.moves = moves
+        self.step = 0
+        self.last_pose = None
+        self.last_time = -10.0
+        self.hits = 0
+
+    def next(self, feel, hits, now):
+        """The pose to send now, or None. `hits` counts all peaks so far."""
+        hit = hits != self.hits
+        if now - self.last_time < self.MIN_GAP:
+            return None
+        self.hits = hits
+        gap, poses = self.moves[feel["state"]]
+        if feel["level"] < self.QUIET:
+            pose = REST
+        elif feel["state"] == "PUNCHY":
+            if hit:
+                self.step += 1
+                pose = poses[self.step % len(poses)]
+            elif now - self.last_time > 0.5:
+                pose = REST
+            else:
+                return None
+        elif now - self.last_time < gap:
+            return None
+        else:
+            self.step += 1
+            pose = poses[self.step % len(poses)]
+        if pose == self.last_pose:
+            return None
+        self.last_pose = pose
+        self.last_time = now
+        return pose

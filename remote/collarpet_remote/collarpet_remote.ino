@@ -15,7 +15,7 @@
 #include <Wire.h>
 #include "collarpet_lora.h"
 
-static const char *REMOTE_VERSION = "5.0.0";
+static const char *REMOTE_VERSION = "5.1.0";
 
 #define ENABLE_NEOPIXELS 1
 #define ENABLE_LOCAL_BH1750 0
@@ -632,11 +632,13 @@ bool shutdownGoodNight = false;
 char pendingMasterRequester[13] = {0};
 char pendingShutdownRequester[13] = {0};
 uint8_t vuModeSetting = 0;        // 0 Auto, 1 Always, 2 Off
+uint32_t vuSelectionHoldUntilMs = 0;  // ignore older mirrored values after a change here
 uint8_t vuSensitivitySetting = 1; // 0 Low, 1 Normal, 2 High
 uint8_t vuPaletteSetting = 0;     // index into VU_PALETTES
 
 // Names understood by the collar firmware (VU_PALETTE command).
-static const char *const VU_PALETTES[] = {"AUTO", "CLASSIC", "OCEAN", "SUNSET", "PLASMA", "MONO"};
+static const char *const VU_PALETTES[] = {"AUTO", "CLASSIC", "OCEAN", "SUNSET", "PLASMA", "MONO",
+                                          "FIRE", "ICE", "RAINBOW"};
 static constexpr int VU_PALETTE_COUNT = sizeof(VU_PALETTES) / sizeof(VU_PALETTES[0]);
 
 // Gear setup used to be on the BLE master only. With the collar as master every
@@ -1285,10 +1287,10 @@ void applyLoRaPetState(String payload) {
     lastPayload = payload;
     String oldTitle = state.songTitle;
 
-    // 18 fields from remotes, 20 from the collar.
-    String fields[20];
+    // 18 fields from remotes, 21 from the collar.
+    String fields[21];
     int count = 0, start = 0;
-    while (count < 20) {
+    while (count < 21) {
         int comma = payload.indexOf(',', start);
         if (comma < 0) { fields[count++] = payload.substring(start); break; }
         fields[count++] = payload.substring(start, comma);
@@ -1319,8 +1321,14 @@ void applyLoRaPetState(String payload) {
     if (count >= 19 && (int32_t)(collarLedSelectionHoldUntilMs - millis()) <= 0) {
         state.collarLedPercent = constrain(fields[18].toInt(), 0, 100);
     }
-    if (count >= 20) {
-        int light = fields[19].toInt();  // 0 dark, 1 between, 2 bright
+    // Three digits: VU mode, sensitivity and theme. Empty while the Pi is away.
+    if (count >= 20 && fields[19].length() == 3 && (int32_t)(vuSelectionHoldUntilMs - millis()) <= 0) {
+        vuModeSetting = constrain(fields[19][0] - '0', 0, 2);
+        vuSensitivitySetting = constrain(fields[19][1] - '0', 0, 2);
+        vuPaletteSetting = constrain(fields[19][2] - '0', 0, VU_PALETTE_COUNT - 1);
+    }
+    if (count >= 21) {
+        int light = fields[20].toInt();  // 0 dark, 1 between, 2 bright
         if (light == 0) autoDisplayInverted = true;
         else if (light == 2) autoDisplayInverted = false;
     }
@@ -2131,6 +2139,10 @@ void drawMenuScreen() {
             if (collarLevels[i] == state.collarLedPercent) display.print(" *");
         }
 
+        if ((menuPage == MENU_VU_MODE && i == vuModeSetting) ||
+            (menuPage == MENU_VU_SENS && i == vuSensitivitySetting) ||
+            (menuPage == MENU_VU_PALETTE && i == vuPaletteSetting)) display.print(" *");
+
         if (menuPage == MENU_DISPLAY && i <= 2 && i == (int)remoteDisplayMode) display.print(" *");
 
         display.setTextColor(displayFg());
@@ -2729,17 +2741,17 @@ void menuSelect() {
             break;
 
         case MENU_VU_MODE:
-            vuModeSetting = menuSelection;
+            vuModeSetting = menuSelection; vuSelectionHoldUntilMs = millis() + 2500;
             notifyPiCommand(String("VU|MODE|") + (vuModeSetting == 0 ? "AUTO" : vuModeSetting == 1 ? "ALWAYS" : "OFF"));
             hapticClick(); queueRedraw(); break;
 
         case MENU_VU_SENS:
-            vuSensitivitySetting = menuSelection;
+            vuSensitivitySetting = menuSelection; vuSelectionHoldUntilMs = millis() + 2500;
             notifyPiCommand(String("VU|SENS|") + (vuSensitivitySetting == 0 ? "LOW" : vuSensitivitySetting == 1 ? "NORMAL" : "HIGH"));
             hapticClick(); queueRedraw(); break;
 
         case MENU_VU_PALETTE: {
-            vuPaletteSetting = menuSelection; notifyPiCommand(String("VU|PALETTE|") + VU_PALETTES[vuPaletteSetting]);
+            vuPaletteSetting = menuSelection; vuSelectionHoldUntilMs = millis() + 2500; notifyPiCommand(String("VU|PALETTE|") + VU_PALETTES[vuPaletteSetting]);
             hapticClick(); queueRedraw(); break;
         }
 

@@ -169,3 +169,21 @@ The direct servo path is intentionally rate-limited. The goal is expressive move
 The current classifier should be treated as an experimental heuristic. Real-world testing with different music, crowd noise, speech, blower noise and collar placement will determine whether the state boundaries and movement vocabularies need adjustment.
 
 A future version could add real onset/beat analysis, spectral-band energy and longer-term rhythm tracking. Those would allow more musical timing without pretending that raw amplitude alone is a beat detector.
+
+## VU meter on the collar LEDs
+
+The LED strip shows the loudness as a bar that grows from the middle, with a marker for the recent peak. The scale follows the loudest recent sound, so the bar moves with the beat in a quiet room as well as next to a loudspeaker. Silence stays dark.
+
+Mode, sensitivity and theme can be set on every remote ("VU settings") and on the PT35 ("Audio"). They are stored on the Orange Pi and survive a restart.
+
+| Setting | Values |
+|---|---|
+| Mode | Auto (only while music is detected), Always, Off |
+| Sensitivity | Low, Normal, High: how quiet a sound may be and still fill the bar |
+| Theme | Auto, Classic, Ocean, Sunset, Plasma, Mono, Fire, Ice, Rainbow |
+
+The Auto theme follows the mood: happy is Rainbow, annoyed and fox found are Fire, curious and idle are Ocean, and so on.
+
+To add a theme, extend the list in the same order in three places: `VUPalette` and `vuColor()` in the ESP32 firmware, `VU_PALETTES` in the remote firmware, and `VU_PALETTES` in `pi/collarpet.py`. The tests check that the lists match.
+
+Music detection is simple: loud speech can also count as music. If the VU meter shows up too often, switch the mode to Off or Always by hand.

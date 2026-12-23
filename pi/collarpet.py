@@ -38,6 +38,7 @@ import asyncio
 import signal
 import struct
 import time
+import glob
 import json
 import csv
 import logging
@@ -68,6 +69,7 @@ else:
     from bleak import BleakScanner, BleakClient
 import serial
 import lora_link
+import music_feel
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 try:
@@ -90,7 +92,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.5.5-vu-gear"
+VERSION = "9.6.0-lora"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -144,9 +146,8 @@ EARS_CONNECTED = False
 
 # --- GEAR VU ACTIVE V1 ---
 GEAR_VU_ACTIVE = False
-GEAR_VU_INTERVAL = 0.20
-GEAR_VU_DEADZONE = 0.07
-GEAR_VU_SMOOTH = 0.72
+GEAR_RETRY_SECONDS = 20.0   # between automatic attempts to reach absent gear
+GEAR_MOVE_SECONDS = 6.0     # leave a tail move from the menu alone for this long
 
 # Tail Company MiTail BLE profiles.  Keep both generations because stock
 # MiTail firmware in the wild may expose either the original MiTail UUIDs or
@@ -209,6 +210,7 @@ ESP_BAUD = 115200
 ESP_HELLO_INTERVAL = 30.0
 ESP_PING_INTERVAL = 2.0
 ESP_WATCHDOG_SECONDS = 10.0
+ESP_PORT_SWITCH_SECONDS = 12.0   # without a handshake, try the next port
 
 # systemd application watchdog. The service unit uses WatchdogSec=20; this task
 # feeds it every 5 seconds. If the Python event loop wedges, systemd restarts us.
@@ -230,7 +232,7 @@ AUDIO_MUSIC_ENTER_CONF = 0.52
 AUDIO_MUSIC_EXIT_CONF = 0.30
 AUDIO_MUSIC_ENTER_SECONDS = 0.8
 AUDIO_MUSIC_EXIT_SECONDS = 2.0
-AUDIO_VU_INTERVAL = 0.040       # 25 Hz UART level stream while music is active
+AUDIO_VU_INTERVAL = 0.025       # one frame per 32 ms audio chunk, about 30 per second
 AUDIO_STALE_SECONDS = 1.0
 
 # --- LUMA VOICE V1 ---
@@ -412,6 +414,8 @@ class ESPState:
     last_pong: float = 0.0
     failsafe: bool = True
     stealth: bool = False
+    link_epoch: int = 0      # counts handshakes: a new one means "send everything again"
+    last_hello_tx: float = 0.0
 
     light_lux: Optional[float] = None
     temp_c: Optional[float] = None
@@ -1380,6 +1384,22 @@ def setup_logging():
 LOGGER = setup_logging()
 
 
+EVENT_FILE_MAX_BYTES = 10_000_000
+
+
+def rotate_event_file():
+    """Keeps three older files, so the log cannot fill the SD card."""
+    try:
+        if EVENT_FILE.stat().st_size < EVENT_FILE_MAX_BYTES:
+            return
+    except FileNotFoundError:
+        return
+    names = [EVENT_FILE] + [EVENT_FILE.with_name(f"events.{i}.jsonl") for i in (1, 2, 3)]
+    for older, newer in ((names[3], names[2]), (names[2], names[1]), (names[1], names[0])):
+        if newer.exists():
+            newer.replace(older)
+
+
 def log_event(kind, **fields):
     event = {
         "time": datetime.now().isoformat(timespec="milliseconds"),
@@ -1387,6 +1407,7 @@ def log_event(kind, **fields):
         **fields,
     }
     try:
+        rotate_event_file()
         with EVENT_FILE.open("a", encoding="utf-8") as f:
             f.write(json.dumps(event, ensure_ascii=False) + "\n")
     except Exception as e:
@@ -1400,6 +1421,8 @@ ble_env = BLEEnvironment()
 esp = ESPState()
 world = WorldState()
 audio = AudioState(device=AUDIO_DEVICE)
+audio_feel = {"state": "CALM", "level": 0.0}   # from music_feel.py, about 8 times per second
+audio_feel_hits = 0
 neural = NeuralState()
 remote = RemoteMirrorState()
 remote_ble_device = None
@@ -1437,13 +1460,19 @@ STEALTH = False
 COLLAR_LED_PERCENT = 100
 VU_MODE = "AUTO"
 VU_SENS = "NORMAL"
+# Same order as in the collar and remote firmware: the remotes get the index.
+VU_MODES = ("AUTO", "ALWAYS", "OFF")
+VU_SENSITIVITIES = ("LOW", "NORMAL", "HIGH")
+VU_PALETTES = ("AUTO", "CLASSIC", "OCEAN", "SUNSET", "PLASMA", "MONO", "FIRE", "ICE", "RAINBOW")
+VU_PALETTE = "AUTO"
 
 def load_runtime_settings():
-    global COLLAR_LED_PERCENT, VU_MODE, VU_SENS
+    global COLLAR_LED_PERCENT, VU_MODE, VU_SENS, VU_PALETTE
     try:
         data = json.loads(SETTINGS_FILE.read_text())
         if data.get("vu_mode") in ("AUTO","ALWAYS","OFF"):VU_MODE=data["vu_mode"]
         if data.get("vu_sens") in ("LOW","NORMAL","HIGH"):VU_SENS=data["vu_sens"]
+        if data.get("vu_palette") in VU_PALETTES:VU_PALETTE=data["vu_palette"]
         COLLAR_LED_PERCENT = max(0, min(100, int(data.get("collar_led_percent", COLLAR_LED_PERCENT))))
     except Exception:
         pass
@@ -1455,7 +1484,7 @@ def save_runtime_settings():
         tmp.write_text(json.dumps({
             "version": 1,
             "collar_led_percent": int(COLLAR_LED_PERCENT),
-            "vu_mode":VU_MODE,"vu_sens":VU_SENS,
+            "vu_mode":VU_MODE,"vu_sens":VU_SENS,"vu_palette":VU_PALETTE,
             "saved": datetime.now().isoformat(timespec="seconds"),
         }, indent=2))
         tmp.replace(SETTINGS_FILE)
@@ -1566,6 +1595,17 @@ def parse_gear_battery(text, legacy=False):
         return value if 0<=value<=100 else None
     return None
 
+async def gear_auto_connect(manager, manual=False):
+    """Automatic modes must not search for absent gear without a pause: each
+    attempt scans for four seconds and takes the radio from everything else."""
+    if not manager.connected and time.monotonic() < manager.retry_at:
+        return False
+    if await manager.connect(manual=manual):
+        return True
+    manager.retry_at = time.monotonic() + GEAR_RETRY_SECONDS
+    return False
+
+
 class TailGearManager:
     """Non-blocking MiTail BLE owner with phone-friendly AUTO release.
 
@@ -1575,9 +1615,9 @@ class TailGearManager:
     """
 
     def __init__(self):
-        self.vu_last_send=0.0
-        self.vu_smooth=0.0
-        self.vu_phase=0
+        self.dancer = music_feel.GearDancer(music_feel.TAIL_MOVES)
+        self.retry_at = 0.0
+        self.move_until = 0.0
         self.queue = asyncio.Queue()
         self.client = None
         self.profile = None
@@ -1891,16 +1931,16 @@ class TailGearManager:
             return False
 
     async def _active_tick(self):
-        if not (GEAR_MAIN_ENABLED and TAIL_ENABLED and TAIL_ACTIVE_MODE):
+        if not (GEAR_MAIN_ENABLED and TAIL_ENABLED and TAIL_ACTIVE_MODE) or GEAR_VU_ACTIVE:
             return
         now = time.monotonic()
         if now - self.active_last_send < 0.50:
             return
-        if not await self.connect(manual=True):
+        if not await self._auto_connect(manual=True):
             return
 
         mood = str(world.mood).lower()
-        moving = bool(getattr(esp.imu, "moving", False))
+        moving = bool(esp.moving)
         self.active_phase = (self.active_phase + 1) & 3
         amp = 1
         if mood in ("happy", "excited", "foxfound"): amp = 2
@@ -1930,30 +1970,19 @@ class TailGearManager:
         print("[TAIL] released for phone")
         log_event("tail_released")
 
-    async def _vu_tick(self):
-        if not (GEAR_MAIN_ENABLED and TAIL_ENABLED and GEAR_VU_ACTIVE):
-            return
+    async def _auto_connect(self, manual=False):
+        return await gear_auto_connect(self, manual)
+
+    async def _music_move_tick(self):
+        """Moves the tail to the character of the music (see music_feel.py)."""
         now=time.monotonic()
-        if now-self.vu_last_send < GEAR_VU_INTERVAL:
+        if not (GEAR_MAIN_ENABLED and TAIL_ENABLED and GEAR_VU_ACTIVE) or now<self.move_until:
             return
-
-        raw=max(float(audio.level),float(audio.peak_level)*0.85)
-        raw=max(0.0,min(1.0,raw))
-        self.vu_smooth=GEAR_VU_SMOOTH*self.vu_smooth+(1.0-GEAR_VU_SMOOTH)*raw
-        level=self.vu_smooth
-
-        if not await self.connect(manual=False):
+        if not await self._auto_connect():
             return
-
-        if level < GEAR_VU_DEADZONE:
-            pos=4
-        else:
-            excursion=1 if level < 0.28 else (2 if level < 0.62 else 3)
-            self.vu_phase ^= 1
-            pos=max(1,min(7,4 + (excursion if self.vu_phase else -excursion)))
-
-        await self._write(f"DSSP A{pos}B{pos}L16M16H0")
-        self.vu_last_send=now
+        pose=self.dancer.next(audio_feel, audio_feel_hits, now)
+        if pose:
+            await self._write(f"DSSP A{pose[0]}B{pose[1]}L16M16H0")
         self.last_activity=now
 
     async def run(self):
@@ -1961,7 +1990,7 @@ class TailGearManager:
         while not stop_event.is_set():
             try:
                 try:
-                    op, value = await asyncio.wait_for(self.queue.get(), timeout=0.5)
+                    op, value = await asyncio.wait_for(self.queue.get(), timeout=0.1 if GEAR_VU_ACTIVE else 0.5)
                 except asyncio.TimeoutError:
                     op = None
                     value = None
@@ -1975,6 +2004,7 @@ class TailGearManager:
                 elif op == "RELEASE":
                     await self.release()
                 elif op == "MOVE" and str(value).upper() in TAIL_MOVE_COMMANDS:
+                    self.move_until = time.monotonic() + GEAR_MOVE_SECONDS
                     await self._write(str(value).upper())
                 elif op == "LED" and str(value).upper() in TAIL_LED_COMMANDS:
                     await self._write(str(value).upper())
@@ -1987,7 +2017,7 @@ class TailGearManager:
                 await self._battery_tick()
                 await self._keep_tick()
                 await self._active_tick()
-                await self._vu_tick()
+                await self._music_move_tick()
 
                 if self.connected and not TAIL_ACTIVE_MODE and not TAIL_KEEP_CONNECTED and not GEAR_VU_ACTIVE and not self.manual_hold:
                     idle = time.monotonic() - self.last_activity
@@ -2008,9 +2038,8 @@ class TailGearManager:
 class EarGearManager:
     """EarGear 2 BLE owner. Setup lives on the master remote; actions may relay from nodes."""
     def __init__(self):
-        self.vu_last_send=0.0
-        self.vu_smooth=0.0
-        self.vu_phase=0
+        self.dancer=music_feel.GearDancer(music_feel.EAR_MOVES)
+        self.retry_at=0.0
         self.queue=asyncio.Queue(); self.client=None; self.profile=None; self.connected=False
         self.manual_hold=False; self.last_activity=0.0; self.last_rx=""; self.last_error=""; self.battery=-1; self.learned={}
         self.active_phase=0; self.active_last_send=0.0; self.music_phase=0; self.music_last_send=0.0
@@ -2210,12 +2239,12 @@ class EarGearManager:
         except Exception as e: self.last_error=str(e); print(f"[EARS] write failed: {e}"); return False
 
     async def _active_tick(self):
-        if getattr(self,"manual_pose",False) or not (GEAR_MAIN_ENABLED and EARS_ENABLED and EARS_ACTIVE_MODE):
+        if getattr(self,"manual_pose",False) or not (GEAR_MAIN_ENABLED and EARS_ENABLED and EARS_ACTIVE_MODE) or GEAR_VU_ACTIVE:
             return
         now=time.monotonic()
         if now-self.active_last_send < 0.50:
             return
-        if not await self.connect(manual=True):
+        if not await self._auto_connect(manual=True):
             return
 
         mood=str(world.mood).lower()
@@ -2260,12 +2289,12 @@ class EarGearManager:
         print("[EARS] released for phone"); log_event("ears_released")
 
     async def _music_tick(self):
-        if getattr(self,"manual_pose",False) or not (GEAR_MAIN_ENABLED and EARS_ENABLED and EARS_MUSIC_REACT and audio.music):
+        if getattr(self,"manual_pose",False) or not (GEAR_MAIN_ENABLED and EARS_ENABLED and EARS_MUSIC_REACT and audio.music) or GEAR_VU_ACTIVE:
             return
         now=time.monotonic()
         if now-self.music_last_send < 0.55:
             return
-        if not await self.connect(manual=False):
+        if not await self._auto_connect():
             return
 
         self.music_phase=(self.music_phase+1)&3
@@ -2277,41 +2306,26 @@ class EarGearManager:
         await self._write(f"DSSP A{a}B{b}L18M18H0")
         self.music_last_send=now
 
-    async def _vu_tick(self):
+    async def _auto_connect(self,manual=False):
+        return await gear_auto_connect(self,manual)
+
+    async def _music_move_tick(self):
+        """Moves the ears to the character of the music (see music_feel.py)."""
         if getattr(self,"manual_pose",False) or not (GEAR_MAIN_ENABLED and EARS_ENABLED and GEAR_VU_ACTIVE):
             return
+        if not await self._auto_connect():
+            return
         now=time.monotonic()
-        if now-self.vu_last_send < GEAR_VU_INTERVAL:
-            return
-
-        raw=max(float(audio.level),float(audio.peak_level)*0.85)
-        raw=max(0.0,min(1.0,raw))
-        self.vu_smooth=GEAR_VU_SMOOTH*self.vu_smooth+(1.0-GEAR_VU_SMOOTH)*raw
-        level=self.vu_smooth
-
-        if not await self.connect(manual=False):
-            return
-
-        if level < GEAR_VU_DEADZONE:
-            a,b=4,4
-        elif level < 0.28:
-            a,b=4,3
-        elif level < 0.62:
-            self.vu_phase ^= 1
-            a,b=((3,5) if self.vu_phase else (5,3))
-        else:
-            self.vu_phase ^= 1
-            a,b=((2,5) if self.vu_phase else (5,2))
-
-        await self._write(f"DSSP A{a}B{b}L16M16H0")
-        self.vu_last_send=now
+        pose=self.dancer.next(audio_feel,audio_feel_hits,now)
+        if pose:
+            await self._write(f"DSSP A{pose[0]}B{pose[1]}L16M16H0")
         self.last_activity=now
 
     async def run(self):
         print("[EARS] manager ready")
         while not stop_event.is_set():
             try:
-                try: op,value=await asyncio.wait_for(self.queue.get(),timeout=0.5)
+                try: op,value=await asyncio.wait_for(self.queue.get(),timeout=0.1 if GEAR_VU_ACTIVE else 0.5)
                 except asyncio.TimeoutError: op=value=None
                 if op=="LEARN": await self.learn()
                 elif op=="FORGET": await self.forget()
@@ -2329,7 +2343,7 @@ class EarGearManager:
                 await self._battery_tick()
                 await self._keep_tick()
                 await self._active_tick()
-                await self._vu_tick()
+                await self._music_move_tick()
                 await self._music_tick()
 
                 if self.connected and (not GEAR_MAIN_ENABLED or not EARS_ENABLED): await self.release()
@@ -2899,7 +2913,7 @@ async def remote_rescue_wifi():
 
 def remote_command_handler(sender, data):
     """Handle menu/remote-control notifications from the Heltec."""
-    global STEALTH, COLLAR_LED_PERCENT, GEAR_MAIN_ENABLED, TAIL_ENABLED, VU_MODE, VU_SENS
+    global STEALTH, COLLAR_LED_PERCENT, GEAR_MAIN_ENABLED, TAIL_ENABLED, VU_MODE, VU_SENS, VU_PALETTE
 
     try:
         command = bytes(data).decode("utf-8", errors="ignore").strip()
@@ -2918,8 +2932,8 @@ def remote_command_handler(sender, data):
             if VU_MODE=="OFF":asyncio.create_task(esp_send("VU_OFF"))
         elif parts[1]=="SENS" and parts[2] in ("LOW","NORMAL","HIGH"):
             VU_SENS=parts[2];save_runtime_settings()
-        elif parts[1]=="PALETTE" and parts[2] in ("AUTO","CLASSIC","OCEAN","SUNSET","PLASMA","MONO"):
-            asyncio.create_task(esp_send(f"VU_PALETTE {parts[2]}"))
+        elif parts[1]=="PALETTE" and parts[2] in VU_PALETTES:
+            VU_PALETTE=parts[2];save_runtime_settings()  # esp_state_task sends it
         return
 
     if len(parts) >= 2 and parts[0] == "STEALTH":
@@ -3081,15 +3095,24 @@ def remote_uses_ble() -> bool:
     return not (esp.handshake and lora.radio_alive())
 
 
+def vu_indexes() -> str:
+    return (f"{VU_MODES.index(VU_MODE)}{VU_SENSITIVITIES.index(VU_SENS)}"
+            f"{VU_PALETTES.index(VU_PALETTE)}")
+
+
 async def lora_state_task():
     """Hand the pet state to the ESP, which owns the LoRa radio and its timing."""
     last_pet = last_diag = None
+    epoch = None
     while not stop_event.is_set():
-        if not esp.handshake:
+        if epoch != esp.link_epoch:
+            epoch = esp.link_epoch
             last_pet = last_diag = None
+        if not esp.handshake:
+            pass
         elif REMOTE_TRANSPORT != "ble":
             sig = remote_payload_signature()
-            pet = lora_link.pet_fields(sig)
+            pet = lora_link.pet_fields(sig, vu_indexes())
             diag = lora_link.diag_fields(sig)
             if pet != last_pet:
                 await esp_send(f"LORA_PET {pet}")
@@ -3222,6 +3245,17 @@ async def remote_mirror_task():
 # ESP UART
 # ---------------------------------------------------------------------------
 
+def answer_esp_hello(now):
+    """The ESP only introduces itself while it has no link. If we still think
+    there is one, the ESP has restarted: do not wait for the watchdog."""
+    if esp.handshake:
+        print("[LINK] ESP restarted; connecting again")
+        esp.handshake = False
+    if now - esp.last_hello_tx >= 0.8:
+        esp.last_hello_tx = now
+        asyncio.create_task(esp_send(f"HELLO PI {VERSION}"))
+
+
 def parse_esp_line(line: str):
     now = time.monotonic()
     esp.last_rx = now
@@ -3232,9 +3266,13 @@ def parse_esp_line(line: str):
         return
 
     try:
+        if line.startswith("["):
+            return  # console output, shares the wire when the link runs over USB
+
         if p[0] == "READY":
             esp.ready_version = p[1] if len(p) > 1 else "?"
             print(f"[ESP] ready v{esp.ready_version}")
+            answer_esp_hello(now)
             return
 
         if p[0] == "HELLO" and len(p) >= 2 and p[1] == "ESP":
@@ -3243,13 +3281,14 @@ def parse_esp_line(line: str):
             esp.connected = True
             if not esp.handshake:
                 print(f"[LINK] ESP discovered, v{esp.ready_version or '?'}; sending HELLO")
-            # The heartbeat task will continue sending HELLO PI until ACK.
+            answer_esp_hello(now)
             return
 
         if p[0] == "HELLO_ACK" and len(p) >= 2 and p[1] == "ESP":
             esp.ready_version = p[2] if len(p) > 2 else esp.ready_version
             if not esp.handshake:
                 print(f"[LINK] handshake complete with ESP v{esp.ready_version or '?'}")
+                esp.link_epoch += 1
             esp.handshake = True
             esp.connected = True
             esp.last_pong = now
@@ -3429,25 +3468,48 @@ def _esp_next_tx_line():
     return None, False
 
 
+def next_esp_port(current):
+    """The configured UART, or the ESP's own USB port when a cable is plugged in.
+    That is the way out when one of the two UART wires breaks."""
+    ports = [ESP_PORT] + [p for p in sorted(glob.glob("/dev/serial/by-id/*Espressif*")) if p != ESP_PORT]
+    if current not in ports:
+        return ports[0]
+    return ports[(ports.index(current) + 1) % len(ports)]
+
+
 async def esp_uart_task():
     """Single owner for ESP UART RX + TX. No other task may access esp_serial."""
     global esp_serial
     rxbuf = bytearray()
+    port = ESP_PORT
+    silent_since = time.monotonic()
 
     while not stop_event.is_set():
         try:
             if esp_serial is None or not esp_serial.is_open:
-                esp_serial = serial.Serial(ESP_PORT, ESP_BAUD, timeout=0, write_timeout=0.5)
+                esp_serial = serial.Serial(port, ESP_BAUD, timeout=0, write_timeout=0.5)
                 try:
                     esp_serial.reset_input_buffer()
                     esp_serial.reset_output_buffer()
                 except Exception:
                     pass
                 rxbuf.clear()
-                print(f"[ESP] UART manager open {ESP_PORT} @ {ESP_BAUD}")
+                print(f"[ESP] UART manager open {port} @ {ESP_BAUD}")
                 await esp_send(f"HELLO PI {VERSION}")
 
             did_work = False
+
+            if esp.handshake:
+                silent_since = time.monotonic()
+            elif time.monotonic() - silent_since > ESP_PORT_SWITCH_SECONDS:
+                silent_since = time.monotonic()
+                other = next_esp_port(port)
+                if other != port:
+                    print(f"[LINK] no answer on {port}; trying {other}")
+                    LOGGER.warning("ESP link: no answer on %s, trying %s", port, other)
+                    port = other
+                    esp_serial.close()
+                    continue
 
             # RX first so telemetry/PONG traffic cannot be starved by VU updates.
             waiting = esp_serial.in_waiting
@@ -3496,6 +3558,8 @@ async def esp_uart_task():
                 pass
             esp_serial = None
             rxbuf.clear()
+            port = next_esp_port(port)  # a pulled USB cable must lead back to the UART
+            silent_since = time.monotonic()
             await asyncio.sleep(1.0)
 
 
@@ -3565,14 +3629,20 @@ async def esp_state_task():
     last_mood = None
     last_stealth = None
     last_led_percent = None
+    last_palette = None
+    epoch = None
 
     while not stop_event.is_set():
+        if epoch != esp.link_epoch:
+            epoch = esp.link_epoch
+            last_mood = last_stealth = last_led_percent = last_palette = None
         if not esp.handshake:
-            last_mood = None
-            last_stealth = None
-            last_led_percent = None
             await asyncio.sleep(0.25)
             continue
+
+        if VU_PALETTE != last_palette:
+            await esp_send(f"VU_PALETTE {VU_PALETTE}")
+            last_palette = VU_PALETTE
 
         if world.mood != last_mood:
             await esp_send(f"MOOD {world.mood.upper()}")
@@ -3607,11 +3677,9 @@ def _audio_norm_from_db(db, floor=-55.0, ceiling=-8.0):
 def _audio_periodicity(values):
     if len(values) < 24:
         return 0.0
-    vals = list(values)
-    mean = sum(vals) / len(vals)
-    x = [v - mean for v in vals]
-    energy = sum(v * v for v in x)
-    if energy <= 1e-12:
+    x = np.asarray(values, dtype=np.float64)
+    x = x - x.mean()
+    if float(x @ x) <= 1e-12:
         return 0.0
 
     # Convert the desired tempo range to envelope-sample lags so this stays
@@ -3624,11 +3692,8 @@ def _audio_periodicity(values):
 
     best = 0.0
     for lag in range(min_lag, max_lag + 1):
-        num = sum(x[i] * x[i - lag] for i in range(lag, len(x)))
-        den_a = sum(x[i] * x[i] for i in range(lag, len(x)))
-        den_b = sum(x[i - lag] * x[i - lag] for i in range(lag, len(x)))
-        den = math.sqrt(max(1e-12, den_a * den_b))
-        best = max(best, num / den)
+        a, b = x[lag:], x[:-lag]
+        best = max(best, float(a @ b) / math.sqrt(max(1e-12, float(a @ a) * float(b @ b))))
     return max(0.0, min(1.0, best))
 
 
@@ -3766,10 +3831,61 @@ def _update_music_hysteresis(now):
         _audio_music_below_since = 0.0
 
 
+class VuMeter:
+    """Turns loudness into a lively bar for the LED strip.
+
+    The scale follows the loudest recent sound. With a fixed scale the bar
+    hardly moved in a quiet room and stuck to the top next to a loudspeaker.
+    """
+    RANGE_DB = 14.0          # bar length: music moves about 6-12 dB between beats
+    # Quieter than this never fills the bar, so silence stays dark.
+    QUIETEST_TOP = {"LOW": -24.0, "NORMAL": -36.0, "HIGH": -48.0}
+
+    def __init__(self):
+        self.top = -36.0
+        self.level = 0.0
+        self.peak = 0.0
+        self.peak_until = 0.0
+        self.last = None
+
+    def update(self, dbfs, now, sensitivity):
+        dt = 0.0 if self.last is None else max(0.0, min(0.5, now - self.last))
+        self.last = now
+
+        if dbfs > self.top:
+            self.top += (dbfs - self.top) * min(1.0, dt * 8.0)
+        else:
+            self.top -= 3.0 * dt
+        self.top = max(self.top, self.QUIETEST_TOP[sensitivity])
+
+        target = max(0.0, min(1.0, 1.0 + (dbfs - self.top) / self.RANGE_DB))
+        self.level = max(target, self.level - 2.5 * dt)
+
+        if self.level >= self.peak:
+            self.peak = self.level
+            self.peak_until = now + 0.45
+        elif now > self.peak_until:
+            self.peak = max(self.level, self.peak - 0.9 * dt)
+        return self.level, self.peak
+
+
+async def _last_line(stream):
+    """Reads arecord's messages. Left unread, they block it once the pipe is full."""
+    last = ""
+    while True:
+        raw = await stream.readline()
+        if not raw:
+            return last
+        last = raw.decode("utf-8", errors="replace").strip() or last
+
+
 async def audio_task():
     """Capture the I2S microphone through ALSA and feed PetMind + ESP VU."""
+    global audio_feel, audio_feel_hits
     last_vu_send = 0.0
     last_music_state = False
+    last_feel = 0.0
+    meter = VuMeter()
 
     if np is None:
         audio.last_error = "numpy unavailable"
@@ -3778,6 +3894,7 @@ async def audio_task():
 
     while not stop_event.is_set():
         proc = None
+        messages = None
         try:
             cmd = [
                 "arecord", "-q",
@@ -3792,6 +3909,7 @@ async def audio_task():
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            messages = asyncio.create_task(_last_line(proc.stderr))
             audio.device = AUDIO_DEVICE
             print(f"[AUDIO] capture {AUDIO_DEVICE} {AUDIO_RATE}Hz {AUDIO_CHANNELS}ch {AUDIO_FORMAT}")
 
@@ -3803,6 +3921,12 @@ async def audio_task():
                 _process_audio_chunk(raw)
                 now = time.monotonic()
                 _update_music_hysteresis(now)
+
+                if now - last_feel >= 0.12:
+                    last_feel = now
+                    audio_feel = music_feel.music_feel.update(
+                        audio.level, audio.peak_level, audio.music_confidence, audio.speech_confidence)
+                    audio_feel_hits += audio_feel["peak_event"]
 
                 # Audio is also personality input now, not merely decoration.
                 # The existing ONNX model consumes arousal/curiosity, so this
@@ -3820,12 +3944,11 @@ async def audio_task():
                     mind.last_stimulus = now
 
                 vu_enabled=VU_MODE=="ALWAYS" or (VU_MODE=="AUTO" and audio.music)
-                vu_gain={"LOW":0.5,"NORMAL":1.0,"HIGH":1.5}[VU_SENS]
+                vu_level,vu_peak=meter.update(audio.dbfs,now,VU_SENS)
                 if vu_enabled and now - last_vu_send >= AUDIO_VU_INTERVAL:
                     last_vu_send = now
                     await esp_send(
-                        f"VU {int(round(min(1.0,audio.level*vu_gain) * 255))} "
-                        f"{int(round(min(1.0,audio.peak_level*vu_gain) * 255))} "
+                        f"VU {int(round(vu_level * 255))} {int(round(vu_peak * 255))} "
                         f"{int(round(audio.music_confidence * 100))}"
                     )
 
@@ -3853,6 +3976,13 @@ async def audio_task():
                 pass
             try:
                 await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except Exception:
+                pass
+        if messages is not None:
+            try:
+                detail = await asyncio.wait_for(messages, timeout=1.0)
+                if detail:
+                    audio.last_error = f"{audio.last_error}: {detail}"
             except Exception:
                 pass
 
@@ -4786,13 +4916,20 @@ def request_stop():
 
 
 # COLLARPET_PT35_MENU_V1
-def add_remote_power_items(menu_class):
-    """The installed PT35 menu predates the collar's radio. Add the remotes to it."""
+def extend_pt35_menu(menu_class):
+    """Adds what the installed PT35 menu does not know yet: VU themes and remotes."""
     original = menu_class.entries
 
     def entries(self):
         items = original(self)
-        if not any(item["id"].startswith("remotes.") for item in items):
+        known = {item["id"] for item in items}
+        if "vu.palette" not in known:
+            items.append(dict(
+                id="vu.palette", label="LED VU theme", group="Audio", type="choice",
+                command="VU|PALETTE", choices=list(VU_PALETTES), value=VU_PALETTE,
+                enabled=True, persistent=True,
+            ))
+        if "remotes.shutdown" not in known:
             for action in ("REBOOT", "SHUTDOWN"):
                 items.append(dict(
                     id=f"remotes.{action.lower()}", label=f"{action.title()} all remotes",
@@ -4812,7 +4949,7 @@ async def pt35_menu_task():
         try:
             module = runpy.run_path('/usr/local/lib/collarpet-menu/runtime_menu.py')
             if 'Menu' in module:
-                add_remote_power_items(module['Menu'])
+                extend_pt35_menu(module['Menu'])
             await module['serve'](globals())
             return
         except asyncio.CancelledError:
@@ -4820,6 +4957,21 @@ async def pt35_menu_task():
         except Exception:
             LOGGER.exception('PT35 menu unavailable; runtime continues')
             await asyncio.sleep(15)
+
+
+async def supervised(name, task):
+    """Restarts a crashed subsystem. Before, one unexpected error silently
+    stopped it (the mood, the display, ...) until the next reboot."""
+    while not stop_event.is_set():
+        try:
+            await task()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            LOGGER.exception("task %s crashed; restarting", name)
+            print(f"[SYS] task {name} crashed: {e}; restarting")
+            await asyncio.sleep(2.0)
 
 
 async def main():
@@ -4892,23 +5044,23 @@ async def main():
     _song_worker_start()
 
     tasks = [
-        asyncio.create_task(systemd_watchdog_task(), name="systemd-watchdog"),
-        asyncio.create_task(esp_uart_task(), name="esp-uart-manager"),
-        asyncio.create_task(esp_heartbeat_task(), name="esp-heartbeat"),
-        asyncio.create_task(esp_device_sync_task(), name="esp-rf-sync"),
-        asyncio.create_task(esp_state_task(), name="esp-state"),
-        asyncio.create_task(ble_task(), name="ble"),
-        asyncio.create_task(audio_task(), name="audio"),
-        asyncio.create_task(song_match_task(), name="song-match"),
-        asyncio.create_task(remote_mirror_task(), name="remote-mirror"),
-        asyncio.create_task(lora_state_task(), name="lora-state"),
-        asyncio.create_task(pt35_menu_task(), name="pt35-menu"),
-        asyncio.create_task(gear_manager.run(), name="tail-gear"),
-        asyncio.create_task(ear_manager.run(), name="ear-gear"),
-        asyncio.create_task(world_task(), name="world"),
-        asyncio.create_task(memory_task(), name="memory"),
-        asyncio.create_task(display_task(), name="epaper"),
-        asyncio.create_task(console_task(), name="console"),
+        asyncio.create_task(supervised("systemd-watchdog", systemd_watchdog_task), name="systemd-watchdog"),
+        asyncio.create_task(supervised("esp-uart-manager", esp_uart_task), name="esp-uart-manager"),
+        asyncio.create_task(supervised("esp-heartbeat", esp_heartbeat_task), name="esp-heartbeat"),
+        asyncio.create_task(supervised("esp-rf-sync", esp_device_sync_task), name="esp-rf-sync"),
+        asyncio.create_task(supervised("esp-state", esp_state_task), name="esp-state"),
+        asyncio.create_task(supervised("ble", ble_task), name="ble"),
+        asyncio.create_task(supervised("audio", audio_task), name="audio"),
+        asyncio.create_task(supervised("song-match", song_match_task), name="song-match"),
+        asyncio.create_task(supervised("remote-mirror", remote_mirror_task), name="remote-mirror"),
+        asyncio.create_task(supervised("lora-state", lora_state_task), name="lora-state"),
+        asyncio.create_task(supervised("pt35-menu", pt35_menu_task), name="pt35-menu"),
+        asyncio.create_task(supervised("tail-gear", gear_manager.run), name="tail-gear"),
+        asyncio.create_task(supervised("ear-gear", ear_manager.run), name="ear-gear"),
+        asyncio.create_task(supervised("world", world_task), name="world"),
+        asyncio.create_task(supervised("memory", memory_task), name="memory"),
+        asyncio.create_task(supervised("epaper", display_task), name="epaper"),
+        asyncio.create_task(supervised("console", console_task), name="console"),
     ]
 
     try:

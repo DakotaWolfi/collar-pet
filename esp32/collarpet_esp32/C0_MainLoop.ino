@@ -4,8 +4,18 @@
 // ============================================================================
 
 void setup() {
+  // First of all: the boot ROM leaves GPIO 43 as a serial output, but it is
+  // wired to the radio's DIO1 output. Hold the radio in reset until loraStart().
+  pinMode(PIN_LORA_DIO1, INPUT);
+  pinMode(PIN_LORA_RST, OUTPUT);
+  digitalWrite(PIN_LORA_RST, LOW);
+
   loraMakeIdentity();  // before the first ADC use
 
+#if ARDUINO_USB_MODE
+  Serial.setRxBufferSize(1024);
+  Serial.setTxBufferSize(2048);
+#endif
   Serial.begin(115200);
 #if ARDUINO_USB_MODE
   Serial.setTxTimeoutMs(0);  // never wait for a USB host that is not reading

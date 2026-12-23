@@ -25,7 +25,7 @@ def clean(value, max_chars):
     return " ".join(text.split())[:max_chars]
 
 
-def pet_fields(sig):
+def pet_fields(sig, vu=""):
     """CP2|PET fields. Coarser than the BLE state, because every change costs
     about half a second of a shared radio channel."""
     (mood, confidence, _version, _ble, _ef, _bpm, _pulse, _lux, _temp, _pressure,
@@ -45,7 +45,7 @@ def pet_fields(sig):
         clean(mood, 16), str(confidence), clean(activity, 18), clean(reason, 22),
         str(int(stealth)), "1", str(battery), str(int(song_confidence)),
         *(str(int(flag)) for flag in flags),
-        clean(artist, 20), clean(title, 20), str(int(led)),
+        clean(artist, 20), clean(title, 20), str(int(led)), clean(vu, 3),
     ])
 
 

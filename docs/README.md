@@ -13,6 +13,7 @@ This directory contains the longer-form documentation for CollarPet. The top-lev
 - [Hardware status](HARDWARE_STATUS.md)
 - [Luma voice commands](VOICE_COMMANDS_PLAN.md)
 - [Music and reactive gear](MUSIC_REACTIONS.md)
+- [Event checklist](EVENT_CHECKLIST.md)
 - [PetMind real-world training](PETMIND_REAL_TRAINING.md)
 
 The project is under active development, so these documents describe the current prototype rather than a frozen specification.

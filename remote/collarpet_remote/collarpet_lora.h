@@ -46,11 +46,23 @@ namespace cplora {
 
 // ---------------- Radio settings: must match on every device ----------------
 
-static constexpr float FREQ_MHZ = 869.525f;  // EU868, 869.40-869.65 MHz, 10 % duty cycle
+// 1: 869.850 MHz with 5 mW, away from Meshtastic.
+// 0: 869.525 MHz with 25 mW. More range, but this is Meshtastic's default slot
+//    in Europe and very busy at hacker events. Remotes with firmware v4.6 and
+//    older only know this one.
+// Change it in both copies of this file, then flash the collar and all remotes.
+#define COLLARPET_LORA_QUIET_CHANNEL 1
+
+#if COLLARPET_LORA_QUIET_CHANNEL
+static constexpr float FREQ_MHZ = 869.850f;  // EU band 869.70-870.00 MHz
+static constexpr int8_t TX_DBM = 7;          // 5 mW e.r.p. limit
+#else
+static constexpr float FREQ_MHZ = 869.525f;  // EU band 869.40-869.65 MHz, 10 % duty cycle
+static constexpr int8_t TX_DBM = 14;
+#endif
 static constexpr float BW_KHZ = 125.0f;
 static constexpr uint8_t SF = 8;
 static constexpr uint8_t CR = 7;
-static constexpr int8_t TX_DBM = 14;
 static constexpr uint16_t PREAMBLE = 8;
 static constexpr float TCXO_V = 1.6f;        // proven on the remotes' HT-RA62
 static constexpr float BUSY_RSSI_DBM = -90.0f;

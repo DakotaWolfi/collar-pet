@@ -247,6 +247,7 @@ String loraStateWithoutPi() {
   p += String(batteryPresent ? batteryPercent : -1);
   p += ",0,0,0,0,0,0,0,0,0,,,";
   p += String(userLedPercent);
+  p += ",";  // VU settings unknown
   return p;
 }
 
@@ -322,8 +323,17 @@ void loraTellRemotes(const char *action, const char *except) {
   }
 }
 
+// A stealth change made while Linux was away must survive its return.
+char loraOfflineStealthFrom[cplora::ID_SIZE] = {0};
+
+void loraReportOfflineStealth() {
+  if (!loraOfflineStealthFrom[0]) return;
+  reply("LORA_CMD " + String(loraOfflineStealthFrom) + " 0 STEALTH|" + (stealth ? "1" : "0"));
+  loraOfflineStealthFrom[0] = 0;
+}
+
 // Without Linux the collar can still be found, buzzed and darkened.
-cplora::Status loraRunWithoutPi(const char *command) {
+cplora::Status loraRunWithoutPi(const char *from, const char *command) {
   if (strcmp(command, "FIND") == 0) {
     if (stealth) return cplora::Status::DENIED;
     startFind();
@@ -337,6 +347,7 @@ cplora::Status loraRunWithoutPi(const char *command) {
   if (cplora::startsWith(command, "STEALTH|")) {
     stealth = command[8] == '1';
     if (stealth) hapticStop();
+    snprintf(loraOfflineStealthFrom, sizeof(loraOfflineStealthFrom), "%s", from);
     return cplora::Status::OK;
   }
   return cplora::Status::NO_BRAIN;
@@ -359,7 +370,7 @@ cplora::Status loraRunCommand(const char *from, const char *command, int16_t rss
     Serial.println("[LORA] power command refused: no private network key set");
     return cplora::Status::DENIED;
   }
-  if (!piHandshake) return loraRunWithoutPi(command);
+  if (!piHandshake) return loraRunWithoutPi(from, command);
 
   reply("LORA_CMD " + String(from) + " " + String(rssi) + " " + command);
   return cplora::Status::OK;

@@ -10,6 +10,7 @@ This folder contains the latest synced Orange Pi runtime source from the `temp r
 
 - `collarpet_ble_client.py`
 - `lora_link.py` (required by `collarpet.py`, copy both to the Orange Pi)
+- `music_feel.py` (required by `collarpet.py`: how tail and ears move to music)
 - `luma_voice.py`
 - `songlib.py`
 - `epaper_driver_select.py`

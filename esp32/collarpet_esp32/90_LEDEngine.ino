@@ -369,14 +369,18 @@ VUPalette autoVUPaletteForMood() {
       return VU_PALETTE_OCEAN;
 
     case MOOD_HAPPY:
+      return VU_PALETTE_RAINBOW;
+
     case MOOD_SOCIAL:
     case MOOD_CONTENT:
       return VU_PALETTE_CLASSIC;
 
     case MOOD_ANNOYED:
+    case MOOD_FOXFOUND:
+      return VU_PALETTE_FIRE;
+
     case MOOD_SUSPICIOUS:
     case MOOD_TRACKING:
-    case MOOD_FOXFOUND:
       return VU_PALETTE_SUNSET;
 
     case MOOD_OVERWHELMED:
@@ -395,36 +399,32 @@ VUPalette effectiveVUPalette() {
 }
 
 uint32_t vuColor(VUPalette palette, float p) {
+  // Four colours per theme from the middle of the meter to its ends, blended.
+  static const uint8_t STOPS[][4][3] = {
+    {{0, 180, 255}, {20, 255, 100}, {255, 150, 0}, {255, 30, 20}},     // CLASSIC
+    {{0, 40, 255}, {0, 140, 255}, {0, 235, 200}, {190, 245, 255}},     // OCEAN
+    {{150, 20, 160}, {255, 35, 80}, {255, 100, 0}, {255, 220, 35}},    // SUNSET
+    {{60, 30, 255}, {160, 25, 255}, {240, 30, 200}, {255, 90, 120}},   // PLASMA
+    {{90, 90, 90}, {145, 145, 145}, {200, 200, 200}, {255, 255, 255}}, // MONO
+    {{120, 8, 0}, {255, 40, 0}, {255, 130, 0}, {255, 230, 90}},        // FIRE
+    {{10, 30, 160}, {40, 120, 255}, {150, 220, 255}, {255, 255, 255}}, // ICE
+  };
+
   p = clampf(p, 0.0f, 1.0f);
-
-  switch (palette) {
-    case VU_PALETTE_OCEAN:
-      if (p < 0.50f) return pixels.Color(0, 90, 255);
-      if (p < 0.82f) return pixels.Color(0, 230, 220);
-      return pixels.Color(190, 245, 255);
-
-    case VU_PALETTE_SUNSET:
-      if (p < 0.45f) return pixels.Color(255, 35, 80);
-      if (p < 0.75f) return pixels.Color(255, 90, 0);
-      return pixels.Color(255, 220, 35);
-
-    case VU_PALETTE_PLASMA:
-      if (p < 0.38f) return pixels.Color(75, 30, 255);
-      if (p < 0.72f) return pixels.Color(220, 25, 255);
-      return pixels.Color(255, 80, 150);
-
-    case VU_PALETTE_MONO: {
-      uint8_t v = (uint8_t)(90 + p * 165.0f);
-      return pixels.Color(v, v, v);
-    }
-
-    case VU_PALETTE_CLASSIC:
-    default:
-      if (p < 0.45f) return pixels.Color(0, 180, 255);
-      if (p < 0.72f) return pixels.Color(20, 255, 100);
-      if (p < 0.90f) return pixels.Color(255, 150, 0);
-      return pixels.Color(255, 30, 20);
+  if (palette == VU_PALETTE_RAINBOW) {
+    uint32_t hue = (uint32_t)(p * 45000.0f) + 65536UL - (millis() * 11UL) % 65536UL;
+    return pixels.ColorHSV((uint16_t)hue, 255, 255);
   }
+
+  int row = (int)palette - (int)VU_PALETTE_CLASSIC;
+  if (row < 0 || row >= (int)(sizeof(STOPS) / sizeof(STOPS[0]))) row = 0;
+  float x = p * 3.0f;
+  int i = min(2, (int)x);
+  float f = x - i;
+  uint8_t rgb[3];
+  for (int c = 0; c < 3; ++c)
+    rgb[c] = (uint8_t)lroundf(STOPS[row][i][c] + (STOPS[row][i + 1][c] - STOPS[row][i][c]) * f);
+  return pixels.Color(rgb[0], rgb[1], rgb[2]);
 }
 
 const char *vuPaletteName(VUPalette p) {
@@ -435,6 +435,9 @@ const char *vuPaletteName(VUPalette p) {
     case VU_PALETTE_SUNSET: return "SUNSET";
     case VU_PALETTE_PLASMA: return "PLASMA";
     case VU_PALETTE_MONO: return "MONO";
+    case VU_PALETTE_FIRE: return "FIRE";
+    case VU_PALETTE_ICE: return "ICE";
+    case VU_PALETTE_RAINBOW: return "RAINBOW";
     default: return "?";
   }
 }
@@ -447,39 +450,42 @@ bool parseVUPalette(String name, VUPalette &out) {
   else if (name == "SUNSET") out = VU_PALETTE_SUNSET;
   else if (name == "PLASMA") out = VU_PALETTE_PLASMA;
   else if (name == "MONO") out = VU_PALETTE_MONO;
+  else if (name == "FIRE") out = VU_PALETTE_FIRE;
+  else if (name == "ICE") out = VU_PALETTE_ICE;
+  else if (name == "RAINBOW") out = VU_PALETTE_RAINBOW;
   else return false;
   return true;
 }
 
 void renderVU(float scale) {
-  // Symmetric meter. v2.5 separates meter geometry from palette selection.
-  float levelF = vuLevel / 255.0f;
-  float peakF = vuPeak / 255.0f;
+  // Symmetric meter that grows from the middle. The Pi sends about 30 values
+  // per second and handles gain, decay and peak hold; the last LED is dimmed
+  // in proportion, so the bar glides instead of jumping from LED to LED.
   int half = LED_COUNT / 2;
-  int lit = constrain((int)lroundf(levelF * half), 0, half);
-  int peakPos = constrain((int)lroundf(peakF * (half - 1)), 0, half - 1);
+  float lit = vuLevel / 255.0f * half;
+  int peakPos = constrain((int)lroundf(vuPeak / 255.0f * (half - 1)), 0, half - 1);
   VUPalette palette = effectiveVUPalette();
 
   for (int d = 0; d < half; ++d) {
-    int left = half - 1 - d;
-    int right = half + d;
-    float p = half > 1 ? d / (float)(half - 1) : 0.0f;
-    uint32_t c = vuColor(palette, p);
-
-    float brightness = (d < lit) ? 0.82f : 0.025f;
-    pixels.setPixelColor(left, scaleColor(c, brightness * scale));
-    if (right < LED_COUNT) pixels.setPixelColor(right, scaleColor(c, brightness * scale));
+    uint32_t c = vuColor(palette, d / (float)(half - 1));
+    float amount = clampf(lit - d, 0.0f, 1.0f);
+    // scaleMoodColor() keeps the hue in the dark, where plain scaling rounds
+    // most colours down to nothing.
+    uint32_t shown = amount > 0.15f ? scaleMoodColor(c, 0.82f * amount * scale)
+                                    : scaleColor(c, 0.025f * scale);
+    pixels.setPixelColor(half - 1 - d, shown);
+    pixels.setPixelColor(half + d, shown);
   }
 
-  if (vuPeak > 4) {
-    int pl = half - 1 - peakPos;
-    int pr = half + peakPos;
-    uint32_t marker = scaleColor(pixels.Color(255, 255, 255), 0.95f * scale);
-    if (pl >= 0 && pl < LED_COUNT) pixels.setPixelColor(pl, marker);
-    if (pr >= 0 && pr < LED_COUNT) pixels.setPixelColor(pr, marker);
+  if (vuPeak > 12) {
+    // White would disappear in the two white themes.
+    bool pale = palette == VU_PALETTE_MONO || palette == VU_PALETTE_ICE;
+    uint32_t marker = scaleMoodColor(pale ? pixels.Color(255, 70, 0) : pixels.Color(255, 255, 255), 0.95f * scale);
+    pixels.setPixelColor(half - 1 - peakPos, marker);
+    pixels.setPixelColor(half + peakPos, marker);
   }
 
-  pixels.show();
+  showSmoothed(0.6f);
 }
 
 void renderLEDs() {
@@ -507,7 +513,9 @@ void renderLEDs() {
 
   if ((int32_t)(flashbangUntilMs - millis()) > 0 && flashbangMode != FLASHBANG_NONE) {
     uint32_t elapsed = millis() - flashbangStartMs;
-    bool on = (elapsed % 150) < 92;
+    // At most three flashes per second. Faster strobes can trigger seizures in
+    // people with photosensitive epilepsy.
+    bool on = (elapsed % 350) < 130;
 
     if (flashbangMode == FLASHBANG_COLOR) {
       // v2.5 COLOR flashbang is spatially animated rather than a static
@@ -694,7 +702,6 @@ void renderLEDs() {
     // Missing VU packets should never strand the collar in VU mode.
     vuMode = false;
     vuLevel = vuPeak = vuMusicConfidence = 0;
-    resetLedSmoothing();
   }
 
   // Mood/expression is the base layer even when no EF device is present.
@@ -805,7 +812,7 @@ void controllerDeepSleep() {
   prepareControllerPowerDown();
 
   reply("STATUS POWERDOWN");
-  PiSerial.flush();
+  piLink->flush();
   Serial.flush();
   loraPowerDown();
   delay(120);

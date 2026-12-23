@@ -44,16 +44,16 @@ If the Orange Pi is off, "Shutdown all" and "Reboot all" answer `PET OFFLINE`. T
 
 ## When the Orange Pi is off or rebooting
 
-The radio belongs to the ESP32, so the remotes stay connected. They show `BRAIN OFFLINE`, `REBOOTING` or `WAKING UP`. FIND, haptics and stealth still work, because the ESP32 handles them itself. Other commands are answered with "no brain".
+The radio belongs to the ESP32, so the remotes stay connected. They show `BRAIN OFFLINE`, `REBOOTING` or `WAKING UP`. FIND, haptics and stealth still work, because the ESP32 handles them itself. A stealth change made during that time is kept when the Orange Pi returns. Other commands are answered with "no brain".
 
 ## Setup
 
 1. Set **USB CDC On Boot: Enabled** for the collar, then flash `esp32/collarpet_esp32`.
-2. Copy `pi/collarpet.py` **and** `pi/lora_link.py` to the Orange Pi and restart the runtime.
+2. Copy `pi/collarpet.py`, `pi/lora_link.py` **and** `pi/music_feel.py` to the Orange Pi and restart the runtime.
 3. Create a private key on the computer you flash from: `python tools/make_lora_key.py`
 4. Flash the collar again and flash every remote with `remote/collarpet_remote`.
 
-After steps 1 and 2 the collar already works with remotes on firmware v4.6. A v4.6 remote that is acting as master does not step down for the collar: restart it, or update it. Once the collar has a key, it only accepts remotes with the same key.
+Remotes with firmware v4.6 do not hear the collar on its default channel, so update all of them. Once the collar has a key, it only accepts remotes with the same key.
 
 ### The private key
 
@@ -81,9 +81,18 @@ The Orange Pi reads the environment variable `COLLARPET_REMOTE_TRANSPORT`:
 
 ## Radio settings
 
-869.525 MHz, 125 kHz bandwidth, spreading factor 8, coding rate 4/7, 14 dBm, preamble 8, TCXO 1.6 V, private sync word. Collar and remotes must use the same values, which are defined in `collarpet_lora.h`.
+125 kHz bandwidth, spreading factor 8, coding rate 4/7, preamble 8, TCXO 1.6 V, private sync word. All devices must use the same values, which are defined in `collarpet_lora.h`.
 
-These settings are for the EU band 869.40–869.65 MHz, which allows 10 % transmit time. The collar and remotes budget their airtime to stay below that. Other regions need other settings.
+`COLLARPET_LORA_QUIET_CHANNEL` in that file selects the channel:
+
+| Value | Frequency | Power | Use |
+|---|---|---|---|
+| `1` (default) | 869.850 MHz | 5 mW | Away from Meshtastic, so better at crowded events |
+| `0` | 869.525 MHz | 25 mW | More range. This is also the default slot of Meshtastic in Europe, and the only channel that remotes with firmware v4.6 or older know |
+
+After changing it, change the other copy of the file too, then flash the collar **and** all remotes.
+
+Both channels are for Europe; other regions need other settings. The 5 mW band 869.7–870 MHz has no transmit time limit (ERC/REC 70-03, entry h1.8), the other one allows 10 %. The collar and the remotes stay below 10 % on both, to leave room for each other.
 
 A full state packet takes about half a second to send. That is why the state is coarser than over Bluetooth, is sent at most every 5 seconds, and is only sent while a remote is listening.
 
@@ -97,7 +106,7 @@ Fields are separated by `|`. IDs are the 12 hex digits of the chip's MAC address
 | `CP1\|QUERY\|remote` | remote → collar | Search and keep-alive |
 | `CP3\|CMD\|collar\|remote\|seq\|command\|mac` | remote → collar | Signed command, up to 4 tries |
 | `CP3\|ACK\|collar\|remote\|seq\|status\|mac` | collar → remote | `OK`, `NOBRAIN` or `DENIED` |
-| `CP2\|PET\|collar\|fields` | collar → all | Pet state, 20 comma-separated fields |
+| `CP2\|PET\|collar\|fields` | collar → all | Pet state, 21 comma-separated fields |
 | `CP2\|DIAG\|collar\|fields` | collar → all | Sensor values, sent when a remote asks |
 | `CP3\|POWER\|collar\|seq\|action\|except\|mac` | collar → all | Remotes `SHUTDOWN` or `REBOOT`, except the given ID (`-` = none). Sent twice |
 | `CP1\|MASTER_LEAVING\|collar` | collar → all | The collar is going to sleep |

@@ -5,8 +5,6 @@
 
 // ---------------- Pi UART protocol ----------------
 
-String piLine;
-
 DeviceType parseDeviceType(const String &s) {
   if (s == "BADGE") return DEV_BADGE;
   if (s == "FOX" || s == "BEACON") return DEV_FOX;
@@ -20,9 +18,9 @@ uint32_t parseHex32(String s) {
 }
 
 void reply(const String &s) {
-  PiSerial.println(s);
+  piLink->println(s);
   lastPiTxMs = millis();
-  Serial.println("[PI TX] " + s);
+  if (piLink != &Serial) Serial.println("[PI TX] " + s);
 }
 
 void startFind() {
@@ -31,13 +29,29 @@ void startFind() {
   resetLedSmoothing();
 }
 
-void processPiCommand(String line) {
+// HELLO decides which wire is used. A UART wire can come loose in the potted
+// collar; a USB cable between the Orange Pi and this board then takes over.
+void usePiLink(Stream *source) {
+  if (piLink == source) return;
+  piLink = source;
+  piHandshake = false;
+#if ARDUINO_USB_MODE
+  // As the Pi link, USB may wait a moment for space. As a console it must not.
+  Serial.setTxTimeoutMs(source == &Serial ? 20 : 0);
+#endif
+  Serial.println(source == &Serial ? "[LINK] Pi is on USB now" : "[LINK] Pi is on the UART now");
+}
+
+void processPiCommand(String line, Stream *source) {
   line.trim();
   if (!line.length()) return;
 
+  if (line.startsWith("HELLO PI")) usePiLink(source);
+  if (source != piLink) return;
+
   lastPiRxMs = millis();
   piRxLineCount++;
-  Serial.println("[PI RX] " + line);
+  if (piLink != &Serial && !line.startsWith("VU ")) Serial.println("[PI RX] " + line);
 
   String tok[8];
   int n = 0, start = 0;
@@ -54,6 +68,7 @@ void processPiCommand(String line) {
   lastPiCommand = tok[0];
 
   if (tok[0] == "HELLO" && n >= 2 && tok[1] == "PI") {
+    bool isNew = !piHandshake;
     piHandshake = true;
     waitingForPi = false;
     failsafe = false;
@@ -64,6 +79,7 @@ void processPiCommand(String line) {
     // The periodic "HELLO ESP" message only means "I exist".
     reply("HELLO_ACK ESP " + String(FIRMWARE_VERSION));
     reply("STATUS FAILSAFE 0");
+    if (isNew) loraReportOfflineStealth();
   }
   else if (tok[0] == "PING" && n >= 2) {
     piPingCount++;
@@ -212,7 +228,6 @@ void processPiCommand(String line) {
     lastPiMessageMs = millis();
     vuMode = false;
     vuLevel = vuPeak = vuMusicConfidence = 0;
-    resetLedSmoothing();
   }
   else if (tok[0] == "VU_PALETTE" && n >= 2) {
     lastPiMessageMs = millis();
@@ -273,16 +288,22 @@ void processPiCommand(String line) {
   }
 }
 
-void servicePiUART() {
-  while (PiSerial.available()) {
-    char c = (char)PiSerial.read();
+void readPiLines(Stream *source, String &buffer) {
+  while (source->available()) {
+    char c = (char)source->read();
     if (c == '\n') {
-      processPiCommand(piLine);
-      piLine = "";
+      processPiCommand(buffer, source);
+      buffer = "";
     } else if (c != '\r') {
-      if (piLine.length() < 260) piLine += c;
-      else piLine = "";
+      if (buffer.length() < 260) buffer += c;
+      else buffer = "";
     }
   }
+}
+
+void servicePiUART() {
+  static String uartLine, usbLine;
+  readPiLines(&PiSerial, uartLine);
+  readPiLines(&Serial, usbLine);
 }
 
