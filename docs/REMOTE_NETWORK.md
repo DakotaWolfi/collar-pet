@@ -143,3 +143,11 @@ Setup and engineering details belong in menus rather than occupying the normal s
 ## Hardware variants
 
 The source deliberately retains compile-time display/hardware options because not every remote is guaranteed to be the same board revision.
+
+## Remote numbers
+
+Each remote can show its own number on the main screen and, larger, on the shutdown screen. List the remote IDs in `remote/collarpet_remote/collarpet_secrets.h`, which Git ignores. The ID is the `node=` value in the boot log, and the position in the list is the number:
+
+```cpp
+#define COLLARPET_REMOTE_IDS "AAAAAAAAAAAA", "BBBBBBBBBBBB"
+```

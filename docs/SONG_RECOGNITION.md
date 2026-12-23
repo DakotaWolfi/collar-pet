@@ -56,6 +56,12 @@ A new identity must clear the stronger threshold. Once a song is already locked,
 
 The thresholds are configurable with `COLLARPET_SONG_ACQUIRE_VOTES` and `COLLARPET_SONG_HOLD_VOTES`.
 
+## How much of the library is searched
+
+Very common hashes say little about a song and take long to look up. The matcher skips hashes with more than 2048 entries (`COLLARPET_SONG_MAX_POSTINGS_PER_HASH`) and then uses the rarest ones first, up to 1,000,000 entries per attempt (`COLLARPET_SONG_MAX_POSTINGS`). Lower the second value if a match takes longer than the two-second interval; the console shows the time as `worker=`.
+
+Up to 9.7.0 the matcher used at most 320 hashes. In a simulation with strong background noise the right song then got about 35 votes, below the 70 it needs. It now gets about 200.
+
 ## Switching between songs
 
 A different candidate is not allowed to replace the current song merely because it wins by one vote.
@@ -94,6 +100,8 @@ songdb/
     offsets.u32
     postings.u32
 ```
+
+To take duplicates, previews or medleys out of the library without fingerprinting everything again, stop the service and run `pi/songdb_disable.py`. It lists the songs first, keeps the old index and catalog, and deletes nothing.
 
 Generated index data is runtime data and does not need to be committed to the repository.
 

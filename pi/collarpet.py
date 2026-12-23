@@ -93,7 +93,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.7.0-lora"
+VERSION = "9.7.1-lora"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -716,80 +716,69 @@ class SongFingerprintDB:
             self.last_diag = {"reason": "no_query_hashes"}
             return None
 
-        max_postings_per_hash = int(os.environ.get("COLLARPET_SONG_MAX_POSTINGS_PER_HASH", "768"))
-        max_query_landmarks = int(os.environ.get("COLLARPET_SONG_MAX_QUERY_LANDMARKS", "320"))
+        # Rarest hashes first, until the posting budget is used up. A small fixed
+        # number of hashes is not enough next to a loud crowd: most hashes of a
+        # microphone recording belong to noise.
+        max_postings_per_hash = int(os.environ.get("COLLARPET_SONG_MAX_POSTINGS_PER_HASH", "2048"))
+        max_postings = int(os.environ.get("COLLARPET_SONG_MAX_POSTINGS", "1000000"))
         shortlist_size = int(os.environ.get("COLLARPET_SONG_SHORTLIST", "12"))
 
         pos = np.searchsorted(self.unique_hashes, qh, side="left")
-        n_unique = self.unique_hash_count
-        useful = []
-        skipped_common = 0
-        missing = 0
-        present = 0
-
-        for ih_u32, qtime, p in zip(qh, qt, pos):
-            p = int(p)
-            if p >= n_unique or int(self.unique_hashes[p]) != int(ih_u32):
-                missing += 1
-                continue
-            present += 1
-            lo = int(self.offsets[p])
-            hi = int(self.offsets[p + 1])
-            count = hi - lo
-            if count <= 0:
-                continue
-            if count > max_postings_per_hash:
-                skipped_common += 1
-                continue
-            useful.append((count, int(ih_u32), int(qtime), lo, hi))
+        inside = np.flatnonzero(pos < self.unique_hash_count)
+        found = inside[np.asarray(self.unique_hashes[pos[inside]]) == qh[inside]]
+        lo = np.asarray(self.offsets[pos[found]], dtype=np.int64)
+        counts = np.asarray(self.offsets[pos[found] + 1], dtype=np.int64) - lo
+        usable = np.flatnonzero((counts > 0) & (counts <= max_postings_per_hash))
 
         self.last_diag = {
             "query_hashes": int(qh.size),
-            "present_hashes": int(present),
-            "missing_hashes": int(missing),
-            "skipped_common": int(skipped_common),
-            "useful_before_limit": int(len(useful)),
+            "present_hashes": int(found.size),
+            "missing_hashes": int(qh.size - found.size),
+            "skipped_common": int(np.count_nonzero(counts > max_postings_per_hash)),
+            "useful_before_limit": int(usable.size),
         }
 
-        if not useful:
+        if not usable.size:
             self.last_diag["reason"] = "no_useful_hashes"
             return None
 
-        useful.sort(key=lambda x: x[0])
-        if len(useful) > max_query_landmarks:
-            useful = useful[:max_query_landmarks]
-        self.last_diag["used_landmarks"] = int(len(useful))
+        usable = usable[np.argsort(counts[usable], kind="stable")]
+        used = max(1, int(np.searchsorted(np.cumsum(counts[usable]), max_postings, side="right")))
+        useful = usable[:used]
+        self.last_diag["used_landmarks"] = int(useful.size)
 
-        votes = {}
-        for _count, _ih, qtime, lo, hi in useful:
-            for packed in self.postings[lo:hi]:
-                pv = int(packed)
-                sid = pv >> self.TIME_BITS
-                if sid >= len(self.songs) or not self.songs[sid]["enabled"]:
-                    continue
-                rt = pv & self.TIME_MASK
-                key = (sid, rt - qtime)
-                votes[key] = votes.get(key, 0) + 1
+        # One key per posting: song in the upper bits, time offset in the lower.
+        lengths = counts[useful]
+        packed = np.concatenate([self.postings[a:a + n] for a, n in zip(lo[useful], lengths)])
+        landmark_hash = np.repeat(qh[found[useful]], lengths)
+        sids = (packed >> self.TIME_BITS).astype(np.int64)
+        shift = 1 << (self.TIME_BITS + 1)
+        offs = (packed & self.TIME_MASK).astype(np.int64) - np.repeat(qt[found[useful]], lengths)
+        enabled = np.zeros(1 << self.SID_BITS, dtype=bool)
+        enabled[:len(self.songs)] = [song["enabled"] for song in self.songs]
+        keep = enabled[sids]
+        keys = (sids[keep] * 2 * shift) + offs[keep] + shift
+        landmark_hash = landmark_hash[keep]
 
-        if not votes:
+        if not keys.size:
             self.last_diag["reason"] = "no_votes"
             return None
 
-        ranked = sorted(votes.items(), key=lambda kv: kv[1], reverse=True)
-        candidate_keys = [key for key, _ in ranked[:max(2, shortlist_size)]]
-        support = {key: set() for key in candidate_keys}
-        wanted = set(candidate_keys)
+        unique_keys, vote_counts = np.unique(keys, return_counts=True)
 
-        for _count, ih, qtime, lo, hi in useful:
-            for packed in self.postings[lo:hi]:
-                pv = int(packed)
-                sid = pv >> self.TIME_BITS
-                if sid >= len(self.songs) or not self.songs[sid]["enabled"]:
-                    continue
-                rt = pv & self.TIME_MASK
-                key = (sid, rt - qtime)
-                if key in wanted:
-                    support[key].add(ih)
+        def split(key):
+            return int(key) // (2 * shift), int(key) % (2 * shift) - shift
+
+        # Enough for the shortlist, plus the best candidate of every other song.
+        best_first = np.argsort(-vote_counts, kind="stable")
+        shortlist = best_first[:max(2, shortlist_size)]
+        other = best_first[unique_keys[best_first] // (2 * shift) != unique_keys[best_first[0]] // (2 * shift)][:1]
+        ranked = [(split(unique_keys[i]), int(vote_counts[i])) for i in shortlist]
+        ranked += [(split(unique_keys[i]), int(vote_counts[i])) for i in other if i not in shortlist]
+        support = {
+            split(unique_keys[i]): np.unique(landmark_hash[keys == unique_keys[i]])
+            for i in shortlist
+        }
 
         top_key, top_votes = ranked[0]
         top_sid, top_offset = top_key
@@ -860,8 +849,8 @@ class SongFingerprintDB:
             "gap": gap,
             "ratio": ratio,
             "used_landmarks": len(useful),
-            "skipped_common": skipped_common,
-            "missing_hashes": missing,
+            "skipped_common": self.last_diag["skipped_common"],
+            "missing_hashes": self.last_diag["missing_hashes"],
         }
 
 

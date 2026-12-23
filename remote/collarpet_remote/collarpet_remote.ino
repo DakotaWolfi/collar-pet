@@ -15,7 +15,7 @@
 #include <Wire.h>
 #include "collarpet_lora.h"
 
-static const char *REMOTE_VERSION = "5.1.2";
+static const char *REMOTE_VERSION = "5.2.0";
 
 #define ENABLE_NEOPIXELS 1
 #define ENABLE_LOCAL_BH1750 0
@@ -1063,6 +1063,31 @@ void drawLoRaIcon(int x, int y) {
     display.drawXBitmap(x, y, image_music_radio_streaming_bits, 17, 16, displayFg());
 }
 
+// Which of the wearer's remotes this is: 1, 2, 3... or 0 when not listed.
+// The IDs belong into the git-ignored collarpet_secrets.h, in this order.
+int remoteNumber() {
+#ifdef COLLARPET_REMOTE_IDS
+    static const char *const ids[] = {COLLARPET_REMOTE_IDS};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        if (strcmp(ids[i], remoteId) == 0) return (int)i + 1;
+    }
+#endif
+    return 0;
+}
+
+void drawRemoteNumber(int x, int y, uint8_t size) {
+    int number = remoteNumber();
+    if (!number) return;
+    int w = 6 * size + 5, h = 8 * size + 5;
+    display.fillRect(x - w, y, w, h, displayFg());
+    display.setTextColor(displayBg());
+    display.setTextSize(size);
+    display.setCursor(x - w + 3, y + 3);
+    display.print(number);
+    display.setTextSize(1);
+    display.setTextColor(displayFg());
+}
+
 void drawStatusBar() {
     const uint16_t fg = displayFg();
     const uint16_t bg = displayBg();
@@ -1124,6 +1149,7 @@ void drawStatusBar() {
         }
     }
 
+    drawRemoteNumber(247, 2, 1);
     display.drawLine(0, 17, 247, 17, fg);
 }
 
@@ -2260,6 +2286,7 @@ void drawPowerScreen(uint8_t mode) {
         display.print("PLEASE WAIT");
     }
 
+    drawRemoteNumber(246, 6, 3);
     display.update();
 }
 
@@ -2386,17 +2413,17 @@ void drawRemoteScreen() {
     drawStatusBar();
     display.drawLine(115, 18, 115, 117, displayFg());
 
-    // Keep the face area about the pet, not about the remote display.
+    // The gear icons sit below the text, so they never cover the face.
     // Enabled gear gets a permanent clean icon; a tiny dot means it is
     // currently connected. This way AUTO-release does not make the gear
     // vanish from the main screen.
     if (state.gearEnabled && state.tailEnabled) {
-        drawTailStatusIcon(25, 102, true);
-        if (state.tailConnected) display.fillRect(46, 110, 3, 3, displayFg());
+        drawTailStatusIcon(121, 102, true);
+        if (state.tailConnected) display.fillRect(142, 110, 3, 3, displayFg());
     }
     if (state.gearEnabled && state.earsEnabled) {
-        drawEarsStatusIcon(67, 102, true);
-        if (state.earsConnected) display.fillRect(88, 110, 3, 3, displayFg());
+        drawEarsStatusIcon(153, 102, true);
+        if (state.earsConnected) display.fillRect(174, 110, 3, 3, displayFg());
     }
 
     const int x = 121;

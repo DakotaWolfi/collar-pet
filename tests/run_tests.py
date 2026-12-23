@@ -31,4 +31,5 @@ else:
     step("LoRa protocol (no C++ compiler found)", False)
 
 step("Pi runtime", subprocess.run([sys.executable, str(ROOT / "tests/test_pi_lora.py")]).returncode == 0)
+step("Pi song library", subprocess.run([sys.executable, str(ROOT / "tests/test_pi_songdb.py")]).returncode == 0)
 sys.exit(bool(failed))
