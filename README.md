@@ -22,11 +22,18 @@ It started as a wearable pet-computer experiment and has grown into a platform f
 - Tail Company tail integration over BLE
 - EarGear integration over BLE
 - Song recognition and known-song reactions
+- [Signs of life](docs/SIGNS_OF_LIFE.md): thoughts, greetings for badges it has met before, a bond that grows, and moods that wander
 - RGB lighting and haptic feedback
 - Environmental, motion, and other sensor integration (GPS supported in code, not currently fitted)
 - Phone-friendly BLE ownership: CollarPet can connect when needed and release gear again when idle
 - Experimental direct-servo active mode for more dynamic tail and ear behaviour
 - PetMind real-world training / labelled event recording workflow
+
+## It has opinions
+
+![Thoughts on the collar display](docs/images/collarpet-signs-of-life.png)
+
+When nothing happens, the pet still thinks, daydreams and remembers who it has met. These are pictures made by the real display code with example data.
 
 ## Current prototype hardware
 
@@ -195,6 +202,8 @@ More detailed subsystem documentation is available in [`docs/`](docs/README.md),
 - [Thermal management](docs/THERMAL_MANAGEMENT.md)
 - [Hardware status](docs/HARDWARE_STATUS.md)
 - [Luma voice commands](docs/VOICE_COMMANDS_PLAN.md)
+- [Signs of life](docs/SIGNS_OF_LIFE.md)
+- [The NPU of the Orange Pi](docs/NPU.md)
 - [PetMind real-world training](docs/PETMIND_REAL_TRAINING.md)
 
 PT35 resources are documented in:

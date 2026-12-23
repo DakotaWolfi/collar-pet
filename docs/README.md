@@ -13,6 +13,8 @@ This directory contains the longer-form documentation for CollarPet. The top-lev
 - [Hardware status](HARDWARE_STATUS.md)
 - [Luma voice commands](VOICE_COMMANDS_PLAN.md)
 - [Music and reactive gear](MUSIC_REACTIONS.md)
+- [Signs of life](SIGNS_OF_LIFE.md)
+- [The NPU of the Orange Pi](NPU.md)
 - [Event checklist](EVENT_CHECKLIST.md)
 - [PetMind real-world training](PETMIND_REAL_TRAINING.md)
 

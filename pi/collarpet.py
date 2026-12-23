@@ -70,6 +70,7 @@ else:
 import serial
 import lora_link
 import music_feel
+import pet_life
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from iledcolor_collar import IledColorPanel
 
@@ -93,7 +94,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.8.1-lora"
+VERSION = "9.9.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -282,6 +283,14 @@ WOLF_FILES = {
     "smug": ASSET_DIR / "wolf_smug.png",
 }
 
+# Second drawing of the same mood; which one is shown changes with the mood.
+WOLF_VARIANTS = {
+    "curious": ASSET_DIR / "wolf_curious_2.png",
+    "foxfound": ASSET_DIR / "wolf_foxfound_2.png",
+}
+# Signs of life (pet_life.py): thoughts, greetings, wandering moods, resting gear.
+LIFE_ENABLED = os.environ.get("COLLARPET_LIFE", "1").lower() not in ("0", "false", "no", "off")
+
 # Environment / fusion thresholds
 DARK_LUX = 10.0
 DIM_LUX = 80.0
@@ -460,6 +469,8 @@ class WorldState:
     light_desc: str = "LIGHT ?"
     gps_desc: str = "GPS ?"
     reason: str = "booting"
+    thought: str = ""
+    mood_changes: int = 0
 
 
 @dataclass
@@ -1237,6 +1248,7 @@ class PetMind:
         self.gesture_pulse = 0.0
         self.gesture_reason = ""
         self.pulse_baseline = 80.0
+        self.life = pet_life.PetLife()
         self.load()
 
     def load(self):
@@ -1245,6 +1257,7 @@ class PetMind:
             self.curiosity = float(data.get("curiosity", self.curiosity))
             self.seen_devices = dict(data.get("seen_devices", {}))
             self.pulse_baseline = float(data.get("pulse_baseline", self.pulse_baseline))
+            self.life.load(data.get("life"), self.seen_devices)
         except Exception:
             pass
 
@@ -1256,6 +1269,7 @@ class PetMind:
             "curiosity": round(self.curiosity, 4),
             "pulse_baseline": round(self.pulse_baseline, 2),
             "seen_devices": self.seen_devices,
+            "life": self.life.dump(),
             "saved": datetime.now().isoformat(timespec="seconds"),
         }, indent=2))
         tmp.replace(MEMORY_FILE)
@@ -1271,6 +1285,13 @@ class PetMind:
             "first_seen": now_wall,
             "count": 0,
         })
+        away = 0.0
+        try:
+            away = (datetime.fromisoformat(now_wall) - datetime.fromisoformat(entry["last_seen"])).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            pass
+        if LIFE_ENABLED:
+            self.life.meet(name, known, away, time.monotonic())
         entry["last_seen"] = now_wall
         entry["count"] = int(entry.get("count", 0)) + 1
         if name:
@@ -1664,6 +1685,7 @@ class TailGearManager:
 
     def __init__(self):
         self.dancer = music_feel.GearDancer(music_feel.TAIL_MOVES)
+        self.resting = False
         self.retry_at = 0.0
         self.move_until = 0.0
         self.queue = asyncio.Queue()
@@ -1994,6 +2016,14 @@ class TailGearManager:
         if mood in ("happy", "excited", "foxfound"): amp = 2
         elif mood in ("sleep", "calm"): amp = 0
         elif moving: amp = 2
+        if LIFE_ENABLED and not mind.life.tail_wags(mood, moving, now):
+            amp = 0
+        if LIFE_ENABLED and amp == 0:
+            if self.resting:
+                return
+            self.resting = True          # one move to the middle, then quiet
+        else:
+            self.resting = False
 
         sign = 1 if self.active_phase < 2 else -1
         a = max(2, min(6, 4 + sign * amp))
@@ -2305,6 +2335,11 @@ class EarGearManager:
             a,b=(4,4)
         else:
             a,b=(4,5) if self.active_phase<2 else (5,4)
+        if LIFE_ENABLED:
+            pose=mind.life.next_ears(mood,now)
+            if pose is None:
+                return
+            a,b=pose
         await self._write(f"DSSP A{a}B{b}L20M20H0")
         self.active_last_send=now
 
@@ -2514,7 +2549,8 @@ def ble_detection_callback(device, advertisement_data):
             rssi = RSSI_ALPHA * raw_rssi + (1.0 - RSSI_ALPHA) * old.rssi
         else:
             rssi = float(raw_rssi)
-            # Only the first sighting for this runtime reaches the mind here.
+        # First sighting for this runtime, or back after a longer absence.
+        if old is None or now - old.last_seen >= pet_life.RETURN_SECONDS:
             mind.observe_device(dev_id, dev_type, name)
 
         devices[address] = EFDevice(
@@ -2773,6 +2809,8 @@ def apply_remote_pet_action(action: str):
         mind.gesture_pulse = max(mind.gesture_pulse, 0.70)
         mind.gesture_reason = "remote attention poke"
         mind.last_stimulus = now
+        if LIFE_ENABLED:
+            mind.life.attention(now)
         asyncio.create_task(esp_send("HAPTIC ATTENTION"))
         log_event("remote_pet", action="attention")
         return
@@ -2793,6 +2831,7 @@ def apply_remote_pet_action(action: str):
         mind.curiosity = max(0.08, mind.curiosity - 0.10)
         mind.gesture_pulse = 0.0
         mind.gesture_reason = ""
+        mind.life.calm()
         log_event("remote_pet", action="calm")
         return
 
@@ -4386,17 +4425,30 @@ def update_world():
         mood = neural.held_expression
         reason = f"neural {neural.confidence:.0%}"
     else:
-        mind_mood, mind_reason = mind.suggested_mood()
+        life = mind.life
+        mind_mood, mind_reason = life.reacting(now) if LIFE_ENABLED else (None, None)
+        if not mind_mood:
+            mind_mood, mind_reason = mind.suggested_mood()
         if mind_mood:
             mood = mind_mood
             reason = mind_reason
+        elif LIFE_ENABLED and audio.available and audio.music:
+            # Before the darkness rule: nobody sleeps at a party.
+            known = bool(audio.song_title and now - audio.song_last_seen <= 30.0)
+            mood, reason = ("happy", "knows this song") if known else ("listening", "hearing music")
         elif lux is not None and lux < DARK_LUX:
             mood = "sleep"
             reason = "dark fallback"
         elif len(items) >= 4:
             mood = "curious"
             reason = "busy EF environment"
+        elif LIFE_ENABLED:
+            drift, drift_reason = life.drifting(now, mind.boredom, datetime.now().hour)
+            if drift:
+                mood, reason = drift, drift_reason
 
+    if mood != world.mood:
+        world.mood_changes += 1
     world.mood = mood
     world.activity = activity
     world.environment = environment
@@ -4476,6 +4528,9 @@ def load_wolf(mood):
         "confused": "curious", "searching": "tracking", "content": "idle",
     }
     path = WOLF_FILES.get(mood, WOLF_FILES.get(art_alias.get(mood, "idle"), WOLF_FILES["idle"]))
+    variant = WOLF_VARIANTS.get(mood)
+    if LIFE_ENABLED and variant and world.mood_changes // 2 % 2 and variant.exists():
+        path = variant
     try:
         img = Image.open(path).convert("L")
         inv = ImageOps.invert(img)
@@ -4618,6 +4673,9 @@ def build_screen():
 
     if warning:
         draw.text((x, min(y, 100)), warning, font=FONT, fill=0)
+    elif world.thought:
+        for row, text in enumerate(pet_life.wrap(world.thought)):
+            draw.text((x, 94 + row * 13), text, font=FONT, fill=0)
 
     return image
 
@@ -4783,6 +4841,14 @@ def display_signatures():
 
     membership = tuple(sorted((d.dev_id, d.dev_type) for d in items))
     primary_id = None if not primary else (primary.dev_id, primary.dev_type)
+    if LIFE_ENABLED:
+        # Chosen here, so that a new thought and the new minute share one refresh.
+        now = time.monotonic()
+        world.thought = mind.life.think(
+            now, datetime.now(), world.mood, mind.boredom, STEALTH,
+            audio.song_title if now - audio.song_last_seen <= 30.0 else "",
+            sum(1 for d in items if d.is_badge),
+        )
 
     full_sig = (
         world.mood,
@@ -4816,6 +4882,7 @@ def display_signatures():
         None if esp.pulse.bpm is None else round(esp.pulse.bpm / 5) * 5,
         round(esp.pulse.quality / 10) * 10,
         datetime.now().strftime("%H:%M"),
+        world.thought,
         audio.song_artist if time.monotonic() - audio.song_last_seen <= 8.0 else "",
         audio.song_title if time.monotonic() - audio.song_last_seen <= 8.0 else "",
         round(audio.song_confidence * 20) * 5 if audio.song_title else 0,
@@ -4916,6 +4983,9 @@ def write_status_snapshot():
             "mood": world.mood,
             "activity": world.activity,
             "reason": world.reason,
+            "thought": world.thought,
+            "bond": round(mind.life.bond, 3),
+            "days_together": mind.life.days_together(datetime.now().date()),
             "curiosity": round(mind.curiosity, 3),
             "arousal": round(mind.arousal, 3),
             "boredom": round(mind.boredom, 3),

@@ -30,6 +30,13 @@ if compiler:
 else:
     step("LoRa protocol (no C++ compiler found)", False)
 
-step("Pi runtime", subprocess.run([sys.executable, str(ROOT / "tests/test_pi_lora.py")]).returncode == 0)
-step("Pi song library", subprocess.run([sys.executable, str(ROOT / "tests/test_pi_songdb.py")]).returncode == 0)
+# Independent of each other, so they run at the same time.
+suites = {"Pi runtime": "test_pi_lora.py", "Pi song library": "test_pi_songdb.py", "Pi signs of life": "test_pi_life.py"}
+running = {name: subprocess.Popen([sys.executable, str(ROOT / "tests" / file)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT) for name, file in suites.items()}
+for name, process in running.items():
+    output = process.communicate()[0]
+    sys.stdout.buffer.write(output)
+    sys.stdout.flush()
+    step(name, process.returncode == 0)
 sys.exit(bool(failed))

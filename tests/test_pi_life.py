@@ -1,0 +1,214 @@
+"""Signs of life: pi/pet_life.py alone, and inside the real pi/collarpet.py."""
+import random
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_pi_lora import load_runtime
+import pet_life
+
+
+def life(seed=1):
+    return pet_life.PetLife(random.Random(seed))
+
+
+class Logic(unittest.TestCase):
+    def test_every_line_fits_the_display(self):
+        pools = list(pet_life.THOUGHTS.values()) + [pet_life.BORED, pet_life.NIGHT, pet_life.MORNING,
+                                                  pet_life.BONDED, pet_life.PETTED]
+        name = "W" * 16
+        lines = [line for pool in pools for line in pool]
+        lines += [f"Who is {name}?", f"{name}! I missed you!", f"Hi again, {name}!", "Day 12345 with you.",
+                  "I know this one!", "99 badges near me."]
+        for line in lines:
+            self.assertTrue(line.isascii(), line)
+            self.assertEqual(" ".join(pet_life.wrap(line)), line)
+
+    def test_thought_changes_only_with_minute_or_mood(self):
+        pet, start, seen = life(), datetime(2026, 12, 27, 20, 0), []
+        for tick in range(3000):                    # ten minutes at 5 Hz
+            text = pet.think(tick * 0.2, start + timedelta(seconds=tick * 0.2), "idle")
+            if not seen or seen[-1] != text:
+                seen.append(text)
+        self.assertEqual(len(seen), 10)
+        self.assertEqual(pet.think(700, start, "idle", stealth=True), "")
+
+    def test_greetings(self):
+        pet = life()
+        pet.meet("Fox", False, 0, 100)
+        self.assertEqual(pet.reacting(101)[0], "curious")
+        pet.meet("Wolf", False, 0, 105)             # crowd: no second greeting yet
+        self.assertIn("Fox", pet.event_thought[0])
+        pet.meet("Fox", True, 60, 200)              # was here a minute ago
+        self.assertEqual(pet.reacting(200), (None, None))
+        pet.meet("Fox", True, 3600, 300)
+        self.assertEqual(pet.event_thought[0], "Hi again, Fox!")
+        pet.meet("Fox", True, 90000, 400)
+        self.assertEqual(pet.event_thought[0], "Fox! I missed you!")
+        pet.meet("AA:BB:CC:DD:EE:FF", False, 0, 500)
+        self.assertEqual(pet.event_thought[0], "Who is somebody?")
+        self.assertEqual(pet.reacting(600), (None, None))
+
+    def test_bond_grows_and_is_remembered(self):
+        pet = life()
+        for i in range(50):
+            pet.attention(1000 + i * 0.1)           # hammering the button
+        self.assertEqual(pet.attention_count, 1)
+        for i in range(1, 41):
+            pet.attention(1000 + i * 60)
+        self.assertGreater(pet.bond, 0.6)
+        other = life()
+        other.load(pet.dump(), {})
+        self.assertEqual(other.bond, pet.bond)
+
+    def test_age_from_old_memory_and_broken_memory(self):
+        pet = life()
+        pet.load(None, {"1": {"first_seen": "2026-09-16T10:00:00"}, "2": {"first_seen": "1970-01-01T00:00:00"},
+                        "3": {"first_seen": None}, "4": "x"})
+        self.assertEqual(pet.days_together(datetime(2026, 9, 18).date()), 3)
+        for bad in (None, [], {"born": 5, "attention_count": "x"}, {"attention_count": -4}):
+            pet.load(bad, {})
+            self.assertEqual((pet.bond, pet.days_together(datetime(2026, 9, 18).date())), (0.0, 1))
+
+    def test_ears_stay_in_range_and_move_less(self):
+        for mood in pet_life.EAR_STYLE | {"idle": 0, "unknown": 0}:
+            pet, moves = life(), 0
+            for tick in range(1200):                # ten minutes at 2 Hz
+                pose = pet.next_ears(mood, tick * 0.5)
+                if pose:
+                    moves += 1
+                    self.assertTrue(all(3 <= p <= 5 for p in pose))
+            self.assertGreaterEqual(moves, 1)
+            self.assertLess(moves, 900, mood)       # before: 1200
+
+
+class Runtime(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.cp = load_runtime(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.cp.logging.shutdown()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        cp = self.cp
+        cp.STEALTH = False
+        cp.LIFE_ENABLED = True
+        cp.esp.__init__()
+        cp.esp.connected = cp.esp.handshake = True
+        cp.esp.light_lux = 200.0
+        cp.audio.__init__()
+        cp.world.__init__()
+        cp.devices.clear()
+        cp.mind.life = life(3)
+        cp.mind.gesture_pulse = cp.mind.new_device_pulse = cp.mind.boredom = 0.0
+        cp.mind.curiosity, cp.mind.arousal = 0.3, 0.1
+        cp.mind.last_stimulus = 0.0
+
+    def evening(self, hours=4):
+        """Counts display changes and mood changes while nothing happens."""
+        cp, clock = self.cp, mock.MagicMock(wraps=datetime)
+        moods, shown, refreshes, previous = [], set(), 0, None
+        start = datetime(2026, 12, 27, 19, 0)
+        for tick in range(0, int(hours * 3600), 2):
+            now = 10_000.0 + tick
+            clock.now.return_value = start + timedelta(seconds=tick)
+            with mock.patch.object(cp.time, "monotonic", return_value=now), mock.patch.object(cp, "datetime", clock):
+                cp.mind.last_update = now - 2.0 if tick else now
+                cp.update_world()
+                signature = cp.display_signatures()
+            if signature != previous:
+                refreshes += 1
+                previous = signature
+            if not moods or moods[-1] != cp.world.mood:
+                moods.append(cp.world.mood)
+            shown.add(cp.world.thought)
+        return moods, shown, refreshes / hours
+
+    def test_quiet_evening(self):
+        moods, shown, per_hour = self.evening()
+        self.cp.LIFE_ENABLED = False
+        self.cp.world.__init__()
+        old_moods, _, old_per_hour = self.evening()
+        print(f"quiet evening: moods {len(set(old_moods))} -> {len(set(moods))}, thoughts {len(shown)}, "
+              f"display changes per hour {old_per_hour:.0f} -> {per_hour:.0f}")
+        self.assertGreaterEqual(len(set(moods)), 3)
+        self.assertGreater(len(shown), 10)
+        self.assertLess(per_hour, 100)
+
+    def test_party_in_the_dark(self):
+        cp = self.cp
+        cp.esp.light_lux = 1.0
+        cp.update_world()
+        self.assertEqual(cp.world.mood, "sleep")
+        cp.audio.available = cp.audio.music = True
+        cp.update_world()
+        self.assertEqual(cp.world.mood, "listening")
+        cp.audio.song_title, cp.audio.song_last_seen = "Song", cp.time.monotonic()
+        cp.update_world()
+        self.assertEqual(cp.world.mood, "happy")
+        cp.STEALTH = True
+        cp.update_world()
+        cp.display_signatures()
+        self.assertEqual((cp.world.mood, cp.world.thought), ("sleepy", ""))
+
+    def test_friend_returns_and_memory_file(self):
+        cp = self.cp
+        cp.mind.seen_devices.clear()
+        cp.mind.observe_device(7, "BADGE", "Fox")
+        cp.mind.seen_devices["00000007"]["last_seen"] = (datetime.now() - timedelta(days=2)).isoformat(timespec="seconds")
+        cp.mind.life.last_greeting = -1e9
+        cp.mind.observe_device(7, "BADGE", "Fox")
+        cp.update_world()
+        self.assertEqual((cp.world.mood, cp.world.reason), ("happy", "old friend"))
+        cp.mind.life.attention(1e6)
+        cp.mind.save()
+        cp.mind.life = life()
+        cp.mind.load()
+        self.assertEqual(cp.mind.life.attention_count, 1)
+
+    def test_switched_off(self):
+        cp = self.cp
+        cp.LIFE_ENABLED = False
+        cp.audio.available = cp.audio.music = True
+        cp.esp.light_lux = 1.0
+        cp.update_world()
+        cp.display_signatures()
+        self.assertEqual((cp.world.mood, cp.world.thought), ("sleep", ""))
+
+    async def test_active_mode_rests(self):
+        cp = self.cp
+        cp.GEAR_MAIN_ENABLED = cp.TAIL_ENABLED = cp.EARS_ENABLED = True
+        cp.TAIL_ACTIVE_MODE = cp.EARS_ACTIVE_MODE = True
+        cp.GEAR_VU_ACTIVE = False
+        cp.mind.life = life(5)
+        for manager in (cp.gear_manager, cp.ear_manager):
+            counts = []
+            for enabled in (False, True):
+                cp.LIFE_ENABLED, sent = enabled, []
+
+                async def write(command):
+                    sent.append(command)
+
+                async def connected(manual=False):
+                    return True
+                manager._write, manager._auto_connect, manager.active_last_send = write, connected, 0.0
+                for tick in range(600):         # five minutes
+                    with mock.patch.object(cp.time, "monotonic", return_value=1000.0 + tick * 0.5):
+                        await manager._active_tick()
+                counts.append(len(sent))
+                self.assertTrue(all(c.startswith("DSSP A") and c[6] in "23456" and c[8] in "23456" for c in sent))
+            print(f"{type(manager).__name__}: commands in five idle minutes {counts[0]} -> {counts[1]}")
+            self.assertEqual(counts[0], 600)
+            self.assertTrue(5 < counts[1] < 400)
+
+
+if __name__ == "__main__":
+    unittest.main()
