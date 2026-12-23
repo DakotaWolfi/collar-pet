@@ -30,4 +30,6 @@ Every picture goes through `pi/epaper_panel.py`, which remembers what each pixel
 - Petting, greetings, songs and stealth are shown after two seconds, a new mood or thought after ten, everything else after fifteen. The activity (resting, active) never causes a refresh. An identical picture is not sent.
 - A mood lasts at least eight seconds, except for real events such as petting or a fox.
 
+Stress test: say "Luma, display test", or write the number of seconds into `~/collarpet/state/epaper_stress`. Another picture appears every second for five minutes, never with a full refresh. At the end a half white, half black picture stays for a minute; old pictures would be visible there. The panel is not cleaned for 15 minutes. The result is in `logs/collarpet.log`.
+
 `MIC!` in the top line means that the microphone delivers nothing at all, usually a loose wire. Luma cannot hear then.

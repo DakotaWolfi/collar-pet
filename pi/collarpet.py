@@ -71,6 +71,8 @@ import serial
 import lora_link
 import music_feel
 import epaper_panel
+import epaper_stress
+import luma_talk
 import pet_life
 import wolf_face
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -96,7 +98,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.11.0-alive"
+VERSION = "9.12.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -1507,6 +1509,7 @@ ble_pause_requested = asyncio.Event()
 ble_scanner_paused = asyncio.Event()
 epaper_lock = asyncio.Lock()
 force_epaper_refresh = asyncio.Event()
+epaper_soon = asyncio.Event()        # an answer is waiting: show it without delay
 epaper_terminal_lock = asyncio.Event()
 
 # Requested state from Linux. Later this can come from a physical ESP input.
@@ -2846,6 +2849,71 @@ def apply_remote_pet_action(action: str):
         return
 
 
+LUMA_ANSWER_SECONDS = 10.0
+luma_answer = ("", "", 0.0)         # face, text, until
+
+
+def luma_say(face, text, mood=None):
+    """Shows an answer of Luma in a speech bubble."""
+    global luma_answer
+    now = time.monotonic()
+    luma_answer = (face, text, now + LUMA_ANSWER_SECONDS)
+    if mood and LIFE_ENABLED:
+        mind.life.talk(mood, now, LUMA_ANSWER_SECONDS)
+    epaper_soon.set()
+    print(f"[LUMA] says: {text}")
+
+
+def luma_ask(question):
+    now = time.monotonic()
+    items = visible_devices()
+    primary = choose_primary(items)
+    song = " by ".join(x for x in (audio.song_title, audio.song_artist) if x) if now - audio.song_last_seen <= 60.0 else ""
+    facts = {
+        "mood": world.mood, "reason": world.reason, "boredom": mind.boredom, "bond": mind.life.bond,
+        "days": mind.life.days_together(datetime.now().date()), "clock": datetime.now(),
+        "battery": current_pi_battery_percent(), "song": song[:48],
+        "friends": ["".join(ch for ch in str(d.name) if " " <= ch <= "~")[:16].strip() or "somebody"
+                    for d in items if d.is_badge],
+        "fox": bool(primary and primary.is_beacon and primary.rssi >= -55),
+    }
+    face, text = luma_talk.answer(question, facts, mind.life.rng)
+    mood = {"praise": "happy", "love": "happy", "howl": "happy", "joke": "happy", "hello": "happy"}.get(question)
+    if question in ("praise", "love"):
+        if LIFE_ENABLED:
+            mind.life.attention(now)
+        asyncio.create_task(esp_send("HAPTIC ATTENTION"))
+    luma_say(face, text, mood)
+
+
+LUMA_CONFIRM = {
+    "lights on": ("happy", "Lights on!"), "lights off": ("sleepy", "Lights off."),
+    "stealth on": ("suspicious", "Stealth on. Shhh."), "stealth off": ("happy", "Stealth off. Here I am!"),
+    "attention": ("petted", "Hey! That is me!"), "wake up": ("startled", "I am awake!"),
+    "calm down": ("content", "Okay. Deep breath."),
+    "haptic feedback on": ("happy", "Buzzing on."), "haptic feedback off": ("content", "Buzzing off."),
+    "ears react on": ("happy", "My ears will answer you."), "ears react off": ("content", "Ears stay still."),
+    "ears music on": ("hearing music", "Ears dance to music."), "ears music off": ("content", "No ear dancing."),
+    "gear vu on": ("hearing music", "Tail and ears follow the music."), "gear vu off": ("content", "No more dancing."),
+}
+
+
+def luma_confirm(cmd):
+    """Says what a command did, or why nothing will move."""
+    tail = cmd.startswith("tail ") or cmd in ("connect tail", "connect gear", "gear vu on")
+    ears = cmd.startswith("ears ") or cmd in ("connect ears", "connect gear", "gear vu on")
+    tail_ok, ears_ok = GEAR_MAIN_ENABLED and TAIL_ENABLED, GEAR_MAIN_ENABLED and EARS_ENABLED
+    if (tail or ears) and not cmd.endswith(" off") and not (tail and tail_ok or ears and ears_ok):
+        luma_say("confused", ("Tail and ears are" if tail and ears else "My tail is" if tail else "My ears are")
+                 + " switched off in the settings.")
+    elif cmd in LUMA_CONFIRM:
+        luma_say(*LUMA_CONFIRM[cmd])
+    elif cmd.startswith("connect "):
+        luma_say("searching", f"Looking for my {cmd.split()[1]}...")
+    elif tail or ears:
+        luma_say("happy", f"{cmd.capitalize()}!")
+
+
 def dispatch_luma_command(command: str, confidence: float = 0.0):
     global STEALTH, COLLAR_LED_PERCENT, _luma_last_led_percent
     global GEAR_VU_ACTIVE
@@ -2853,6 +2921,13 @@ def dispatch_luma_command(command: str, confidence: float = 0.0):
     cmd = " ".join(str(command).lower().split())
     print(f"[LUMA CMD] {cmd} ({confidence:.0%})")
     log_event("luma_command", command=cmd, confidence=round(float(confidence), 3))
+    if cmd.startswith("ask "):
+        luma_ask(cmd[4:])
+        return
+    if cmd == "display test":
+        start_epaper_stress(300)
+        return
+    luma_confirm(cmd)
     if cmd == "gear vu on":
         GEAR_VU_ACTIVE=True
         ear_manager.manual_pose=False
@@ -2938,7 +3013,7 @@ def dispatch_luma_command(command: str, confidence: float = 0.0):
     if cmd == "calm down":
         apply_remote_pet_action("CALM"); return
     if cmd == "status":
-        force_epaper_refresh.set()
+        luma_ask("status")
         asyncio.create_task(esp_send("HAPTIC CLICK"))
         return
 
@@ -4548,7 +4623,10 @@ def _load_font(size, bold=False):
             return ImageFont.truetype(path, size)
         except Exception:
             pass
-    return FONT
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:                   # old Pillow: only one size
+        return FONT
 
 FONT_NOW_LABEL = _load_font(14, True)
 FONT_NOW_TITLE = _load_font(20, True)
@@ -4665,6 +4743,37 @@ def _screen_line(value, chars=21):
     return _pet_text(value, chars)
 
 
+def draw_answer(image, text):
+    """Speech bubble next to the wolf, with the largest letters that fit."""
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((116, 21, 247, 119), 9, fill=255, outline=0, width=2)
+    draw.polygon(((117, 60), (106, 69), (117, 74)), fill=255)
+    draw.line(((117, 60), (106, 69), (117, 74)), fill=0, width=2)
+    for size in (24, 20, 17, 15, 13, 11, 9):
+        font = _load_font(size, True)
+        rows, row = [], ""
+        for word in text.split():
+            longer = f"{row} {word}".strip()
+            if row and draw.textlength(longer, font=font) > 118:
+                rows.append(row)
+                row = word
+            else:
+                row = longer
+        rows.append(row)
+        step = size + 3
+        if len(rows) * step <= 90 and max(draw.textlength(r, font=font) for r in rows) <= 118:
+            break
+    else:                               # a very long name: cut it
+        for i, row in enumerate(rows):
+            while draw.textlength(row, font=font) > 118:
+                row = row[:-1]
+            rows[i] = row
+    top = 70 - len(rows) * step / 2
+    for i, row in enumerate(rows):
+        draw.text((182 - draw.textlength(row, font=font) / 2, top + i * step), row, font=font, fill=0)
+    return font, rows
+
+
 def build_screen():
     if _song_announce_title and time.monotonic() < _song_announce_until:
         return build_now_playing_screen()
@@ -4700,7 +4809,11 @@ def build_screen():
     portrait_right = 106
     portrait_top = 19
 
+    answer_face, answer_text, answer_until = luma_answer
+    answering = bool(answer_text) and time.monotonic() < answer_until
     wolf = current_wolf()
+    if answering and FACE_STYLE != "drawings":
+        wolf = wolf_face.render(wolf_face.FACES.get(answer_face, wolf_face.FACES["idle"]))
     if wolf:
         wolf = wolf.copy()
         # Bigger than v9.4.1 and matched to the remote's visual weight.
@@ -4715,6 +4828,10 @@ def build_screen():
         _draw_tail_icon(draw, 2, 101, True)
     if GEAR_MAIN_ENABLED and EARS_ENABLED and EARS_CONNECTED:
         _draw_ears_icon(draw, 84, 101, True)
+
+    if answering:
+        draw_answer(image, answer_text)
+        return image
 
     # ------------------------------------------------------------------
     # Pet/status text area on the right.
@@ -4923,6 +5040,7 @@ def display_signatures():
     announcing = bool(_song_announce_title and time.monotonic() < _song_announce_until)
     urgent_sig = (
         mind.life.reacting(time.monotonic())[1] if LIFE_ENABLED else None,
+        luma_answer[1:] if time.monotonic() < luma_answer[2] else None,
         STEALTH,
         bool(esp.connected and esp.handshake),
         announcing,
@@ -4954,6 +5072,37 @@ def display_signatures():
     return urgent_sig, face_sig, detail_sig
 
 
+EPAPER_STRESS_FILE = STATE_DIR / "epaper_stress"
+epaper_stress_seconds = 0
+
+
+def start_epaper_stress(seconds):
+    global epaper_stress_seconds
+    epaper_stress_seconds = max(5, min(600, int(seconds)))
+
+
+def epaper_stress_wanted():
+    """Started by voice, or by a file with the number of seconds."""
+    global epaper_stress_seconds
+    if EPAPER_STRESS_FILE.exists():
+        try:
+            start_epaper_stress(EPAPER_STRESS_FILE.read_text().strip() or 300)
+        except (OSError, ValueError):
+            pass
+        EPAPER_STRESS_FILE.unlink()
+    seconds, epaper_stress_seconds = epaper_stress_seconds, 0
+    return seconds
+
+
+async def run_epaper_stress(seconds):
+    LOGGER.info("[EPD] stress test starts: %d s, no full refresh", seconds)
+    stopped = lambda: stop_event.is_set() or epaper_terminal_lock.is_set()
+    async with epaper_lock:
+        result = await asyncio.to_thread(
+            epaper_stress.run, epaper, seconds, lambda size: _load_font(size, True), stopped)
+    LOGGER.info("[EPD] stress test done: %s", result)
+
+
 async def display_task():
     if not EPAPER_AVAILABLE:
         reason = f" ({EPAPER_IMPORT_ERROR})" if EPAPER_IMPORT_ERROR else ""
@@ -4978,13 +5127,20 @@ async def display_task():
                 await asyncio.sleep(DISPLAY_LOOP_INTERVAL)
                 continue
 
+            stress = epaper_stress_wanted()
+            if stress:
+                await run_epaper_stress(stress)
+                continue
+
             now = time.monotonic()
             signatures = display_signatures()
+            soon = epaper_soon.is_set()
+            epaper_soon.clear()
             forced = force_epaper_refresh.is_set()
             if forced:
                 force_epaper_refresh.clear()
 
-            if forced or plan.due(now, signatures):
+            if forced or soon or plan.due(now, signatures):
                 clean = forced or epaper.needs_cleaning(now)
                 async with epaper_lock:
                     kind = await asyncio.to_thread(lambda: epaper_show(build_screen(), clean))

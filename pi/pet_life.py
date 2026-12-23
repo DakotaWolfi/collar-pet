@@ -156,6 +156,10 @@ class PetLife:
         else:
             self._react("social", "friend is back", f"Hi again, {name}!", now, GREETING_SECONDS)
 
+    def talk(self, mood, now, seconds):
+        """The mood of an answer. The words are on the answer screen."""
+        self.reaction = (mood, "talking", now + seconds)
+
     def _react(self, mood, reason, thought, now, seconds):
         self.reaction = (mood, reason, now + seconds)
         # Words and face end together: one display refresh instead of two.

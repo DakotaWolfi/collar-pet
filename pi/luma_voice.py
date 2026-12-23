@@ -2,6 +2,8 @@
 import json, queue, re, threading, time
 from pathlib import Path
 
+import luma_talk
+
 try:
     import numpy as np
 except Exception:
@@ -19,9 +21,28 @@ else:
 
 class LumaVoice:
     SAMPLE_RATE = 16000
-    COMMAND_WINDOW_SECONDS = 4.0
+    COMMAND_WINDOW_SECONDS = 6.0
 
-    WAKE_ALIASES = ("luma", "looma", "lumen", "loom a")
+    WAKE = "luma"
+    TOPICS = ("feel", "feeling", "name", "time", "battery", "song", "music", "playing", "joke", "friends")
+    BEFORE_WAKE = ("hey", "happy", "okay", "oh", "[unk]")     # "hey" is often heard as "happy"
+    WAKE_CONFIDENCE = 0.58          # at the start of a sentence
+    WAKE_CONFIDENCE_INSIDE = 0.9    # in the middle, and only with something to do after it
+    SWITCH_CONFIDENCE = 0.77        # "on" and "off" sound alike
+
+    # The recognizer can only answer with words from its list. With nothing but commands in
+    # it, "Luna" became "Luma" and talking nearby became commands. These words give all the
+    # other sounds a place to go. Measured in docs/LUMA.md.
+    SOUND_ALIKES = tuple("""luna lunar lumen lima llama loom rumor puma human lou lucy luther lumber
+        loony lose room movie loser lunatic illuminate volume plumber boomer tumor humor bloom gloom
+        blue new uma ruler luke look""".split()) + (
+        "loom a", "you ma", "who ma", "lou moss", "lou most", "lou miss", "loo moss", "blue moss",   # Lumos
+        "lou moo", "loo moo", "blue moo", "lou mu", "you moo")                                  # Lumu
+    COMMON_WORDS = tuple("""the a and is in on it to of that this you i we he she they was be are have
+        can do not what with for at will my your me no yes so but if there here about just know like
+        think want time good get go see come make take one two all out up down over then them because
+        now some would could should really maybe never home water light yesterday later tomorrow cable
+        side left right something eat empty only people day night""".split())
 
     # Canonical commands understood by CollarPet.
     COMMANDS = (
@@ -33,7 +54,7 @@ class LumaVoice:
         "attention", "wake up", "calm down", "status",
         "haptic feedback on", "haptic feedback off",
         "ears react on", "ears react off", "ears music on", "ears music off",
-        "connect tail", "connect ears", "connect gear",
+        "connect tail", "connect ears", "connect gear", "display test",
         "gear vu on", "gear vu off",
     )
 
@@ -102,7 +123,8 @@ class LumaVoice:
         self.last_command_time = 0.0
         self.last_wake_time = 0.0
         self.command_window_until = 0.0
-        self._wake_latched = False
+        self._filter = None
+        self._tail = None
         self.dropped_chunks = 0
 
     def start(self):
@@ -122,22 +144,34 @@ class LumaVoice:
             self._thread.join(timeout=2.0)
         self.ready = False
 
+    def _resample(self, x, rate):
+        """To 16 kHz. Without the low-pass, hiss above 8 kHz would be folded into the speech."""
+        if rate == self.SAMPLE_RATE:
+            return x
+        if rate > 0 and rate % self.SAMPLE_RATE == 0:
+            step = rate // self.SAMPLE_RATE
+            if self._filter is None or self._filter[0] != step:
+                n = np.arange(16 * step) - (16 * step - 1) / 2
+                taps = np.sinc(n * 0.9 / step) * np.hamming(len(n))
+                self._filter = (step, (taps / taps.sum()).astype(np.float32))
+                self._tail = np.zeros(len(n) - 1, dtype=np.float32)
+            taps = self._filter[1]
+            x = np.concatenate([self._tail, x])
+            count = max(0, (len(x) - len(taps)) // step + 1)
+            self._tail = x[count * step:]
+            return np.convolve(x, taps, "valid")[::step][:count] if count else x[:0]
+        out_len = max(1, int(round(len(x) * self.SAMPLE_RATE / max(1, rate))))
+        src = np.arange(len(x), dtype=np.float32)
+        dst = np.linspace(0, max(0, len(x)-1), out_len, dtype=np.float32)
+        return np.interp(dst, src, x).astype(np.float32)
+
     def feed_float(self, samples, input_rate):
         if not self.ready or np is None or samples is None or len(samples) < 1:
             return
 
-        x = np.asarray(samples, dtype=np.float32)
-        rate = int(input_rate)
-
-        if rate == self.SAMPLE_RATE:
-            y = x
-        elif rate > 0 and rate % self.SAMPLE_RATE == 0:
-            y = x[:: rate // self.SAMPLE_RATE]
-        else:
-            out_len = max(1, int(round(len(x) * self.SAMPLE_RATE / max(1, rate))))
-            src = np.arange(len(x), dtype=np.float32)
-            dst = np.linspace(0, max(0, len(x)-1), out_len, dtype=np.float32)
-            y = np.interp(dst, src, x).astype(np.float32)
+        y = self._resample(np.asarray(samples, dtype=np.float32), int(input_rate))
+        if not len(y):
+            return
 
         pcm = (np.clip(y, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
@@ -163,21 +197,62 @@ class LumaVoice:
             return t
         return self.ALIASES.get(t)
 
-    def _strip_wake(self, text):
-        t = self._norm(text)
-        for wake in self.WAKE_ALIASES:
-            w = self._norm(wake)
-            if t == w:
-                return True, ""
-            if t.startswith(w + " "):
-                return True, t[len(w):].strip()
-        return False, t
+    def _match(self, words):
+        """(command, confidence) for the words after the wake word, or (None, confidence)."""
+        words = [(w, c) for w, c in words if w != "[unk]"]
+        if not words:
+            return None, 0.0
+        text = " ".join(w for w, _ in words)
+        confidence = sum(c for _, c in words) / len(words)
+        command = self._canonical_command(text)
+        if command:
+            if confidence < self.min_confidence:
+                return None, confidence
+            if words[-1][0] in ("on", "off") and words[-1][1] < self.SWITCH_CONFIDENCE:
+                return "ask on or off", confidence
+            return command, confidence
+        # Questions do no harm, so one lost or wrong word is fine.
+        heard = text.split()
+        best, best_score = None, 0.0
+        for question, phrases in luma_talk.QUESTIONS.items():
+            for phrase in phrases:
+                wanted = phrase.split()
+                common = sum(min(heard.count(w), wanted.count(w)) for w in set(wanted))
+                score = 2.0 * common / (len(heard) + len(wanted))
+                # "what song is it" is about the song, not about the time.
+                score += 0.1 * sum(w in heard for w in wanted if w in self.TOPICS)
+                if (common >= 2 or phrase == text) and score > best_score:
+                    best, best_score = question, score
+        if best and best_score >= 0.7 and confidence >= self.min_confidence:
+            return "ask " + best, confidence
+        return None, confidence
 
-    @staticmethod
-    def _confidence(result):
-        words = result.get("result") or []
-        vals = [float(x.get("conf", 0.0)) for x in words if "conf" in x]
-        return sum(vals) / len(vals) if vals else 1.0
+    def interpret(self, words, window_open):
+        """words: [(word, confidence)] of one utterance. Returns (wake, command, confidence)."""
+        for i, (word, confidence) in enumerate(words):
+            if word != self.WAKE:
+                continue
+            rest = [w for w in words[i + 1:] if w[0] != self.WAKE]
+            command, sure = self._match(rest)
+            at_start = all(w in self.BEFORE_WAKE for w, _ in words[:i])
+            if at_start and confidence >= self.WAKE_CONFIDENCE:
+                if command is None and sum(c >= 0.7 for w, c in rest if w != "[unk]") >= 2:
+                    command = "ask huh"
+                return True, command, sure or confidence
+            if confidence >= self.WAKE_CONFIDENCE_INSIDE and command:
+                return True, command, sure
+            return False, None, confidence
+        if window_open:
+            command, sure = self._match(words)
+            return False, command, sure
+        return False, None, 0.0
+
+    def grammar(self):
+        phrases = set(self.COMMANDS) | set(self.ALIASES)
+        for questions in luma_talk.QUESTIONS.values():
+            phrases.update(questions)
+        return sorted({self.WAKE, "hey " + self.WAKE, "okay " + self.WAKE, "[unk]", *phrases,
+                       *(f"{self.WAKE} {p}" for p in phrases), *self.SOUND_ALIKES, *self.COMMON_WORDS})
 
     def _open_command_window(self):
         now = time.monotonic()
@@ -191,38 +266,24 @@ class LumaVoice:
                 except Exception as e:
                     self.log(f"[LUMA] wake callback failed: {e}")
 
-    def _execute_if_valid(self, text, confidence, had_wake):
+    def handle(self, words):
+        """One finished utterance."""
         now = time.monotonic()
-
-        if had_wake:
+        window_open = now <= self.command_window_until
+        wake, command, confidence = self.interpret(words, window_open)
+        self.last_text = " ".join(w for w, _ in words)
+        self.last_confidence = confidence
+        if wake or window_open:             # other talk nearby is not written to the log
+            heard = " ".join(f"{w}({c:.0%})" for w, c in words)
+            self.log(f"[LUMA] heard {heard} -> {command or ('wake' if wake else 'nothing')}")
+        if wake:
             self._open_command_window()
-
-        # If the utterance was only "Luma", just wait for the next utterance.
-        if not text:
+        if command is None or now - self.last_command_time < 0.6:
             return
-
-        cmd = self._canonical_command(text)
-
-        # Bare commands are ONLY valid while the wake window is open.
-        if not had_wake and now > self.command_window_until:
-            self.log(f"[LUMA] ignored '{text}' (wake window closed)")
-            return
-
-        if cmd is None:
-            self.log(f"[LUMA] heard '{text}' but no valid command")
-            return
-
-        if confidence < self.min_confidence:
-            self.log(f"[LUMA] rejected '{text}' confidence={confidence:.0%}")
-            return
-
-        if now - self.last_command_time < 0.6:
-            return
-
         self.last_command_time = now
-        self.command_window_until = 0.0
-        self.log(f"[LUMA] command '{cmd}' confidence={confidence:.0%}")
-        self.callback(cmd, confidence)
+        if command not in ("ask on or off", "ask huh"):
+            self.command_window_until = 0.0
+        self.callback(command, confidence)
 
     def _worker(self):
         if VOSK_IMPORT_ERROR is not None:
@@ -244,18 +305,7 @@ class LumaVoice:
 
             model = Model(str(self.model_path))
 
-            # Include wake-only, wake+command and bare command phrases.
-            # Bare commands are recognized acoustically but are ignored unless
-            # a recent wake word has opened the command window.
-            phrases = set(self.COMMANDS) | set(self.ALIASES.keys())
-            grammar = []
-            grammar.extend(self.WAKE_ALIASES)
-            grammar.extend(phrases)
-            for wake in self.WAKE_ALIASES:
-                grammar.extend(f"{wake} {p}" for p in phrases)
-            grammar.append("[unk]")
-
-            rec = KaldiRecognizer(model, self.SAMPLE_RATE, json.dumps(sorted(set(grammar))))
+            rec = KaldiRecognizer(model, self.SAMPLE_RATE, json.dumps(self.grammar()))
             rec.SetWords(True)
 
             self.ready = True
@@ -277,16 +327,9 @@ class LumaVoice:
                     continue
 
                 result = json.loads(rec.Result() or "{}")
-                text = self._norm(result.get("text", ""))
-                if not text:
-                    continue
-
-                conf = self._confidence(result)
-                self.last_text = text
-                self.last_confidence = conf
-
-                had_wake, remainder = self._strip_wake(text)
-                self._execute_if_valid(remainder, conf, had_wake)
+                words = [(w["word"], float(w.get("conf", 0.0))) for w in result.get("result") or []]
+                if words:
+                    self.handle(words)
 
         except Exception as e:
             self.last_error = str(e)

@@ -180,6 +180,21 @@ class Epaper(unittest.TestCase):
         self.assertEqual(p.show(a, now, clean=True), "full")
         self.assertEqual((p.changed_pixels, p.fresh), (0, 0))
 
+    def test_stress_without_full_refresh(self):
+        import epaper_stress
+        clock = [1000.0]
+        self.cp.epaper_show(next(self.screens()))
+        full = mock.patch.object(ManufacturerEPD, "displayPartBaseImage", side_effect=AssertionError("full refresh"))
+        with full:
+            result = epaper_stress.run(self.cp.epaper, 300, lambda size: self.cp._load_font(size, True), hold=2,
+                                       clock=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        print("stress:", result)
+        self.assertEqual((result["pictures"], result["full_refreshes"]), (300, 0))
+        final = epaper_stress.check_picture(300, 300.0, 0, lambda size: self.cp._load_font(size, True))
+        self.assertEqual(wrong_pixels(ManufacturerEPD().getbuffer(final)), 0)
+        self.assertEqual(self.cp.epaper.fresh, 0)
+        self.assertFalse(self.cp.epaper.needs_cleaning(clock[0] + 60))      # stays to be judged
+
     def test_older_runtime_can_use_the_new_driver(self):
         epd = self.EPD()
         epd.init()

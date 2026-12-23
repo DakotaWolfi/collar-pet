@@ -67,3 +67,25 @@ class EpaperPanel:
                 finally:
                     self.after_init()
             return "full" if full else "quick"
+
+    def settle(self):
+        """The second push now, for a picture that will stay for long. Returns True if sent."""
+        with self.lock:
+            if self.shown is None or not self.fresh:
+                return False
+            shown, self.shown = self.shown, None
+            driver = self.driver_factory()
+            try:
+                driver.init()
+                self.after_init()
+                driver.displayPartial(shown.to_bytes(self.length, "big"),
+                                      (shown ^ self.fresh).to_bytes(self.length, "big"))
+                self.fresh = 0
+                self.quick_count += 1
+                self.shown = shown
+            finally:
+                try:
+                    driver.sleep()
+                finally:
+                    self.after_init()
+            return True
