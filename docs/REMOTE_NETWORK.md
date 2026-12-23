@@ -40,7 +40,7 @@ Every power action asks for confirmation on the device where you start it. The P
 
 When the collar shuts down properly, it always switches off the remotes too, whoever asked for it. A remote that is out of range misses this and stays on.
 
-If the Orange Pi is off, "Shutdown all" and "Reboot all" answer `PET OFFLINE`. The actions for the other remotes and for this remote still work.
+If the Orange Pi is off, "Shutdown all" and "Reboot all" answer `PET OFFLINE`. A command that fails opens a large pop-up for 5 seconds (`PET OFFLINE`, `NO ANSWER`, `REFUSED` or `NO COLLAR`); any button closes it. The actions for the other remotes and for this remote still work.
 
 ## When the Orange Pi is off or rebooting
 

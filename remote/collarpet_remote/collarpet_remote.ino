@@ -15,7 +15,7 @@
 #include <Wire.h>
 #include "collarpet_lora.h"
 
-static const char *REMOTE_VERSION = "5.1.1";
+static const char *REMOTE_VERSION = "5.1.2";
 
 #define ENABLE_NEOPIXELS 1
 #define ENABLE_LOCAL_BH1750 0
@@ -349,6 +349,15 @@ uint32_t songAnnouncementUntilMs = 0;
 bool songAnnouncementExpiredHandled = true;
 char songAnnouncementArtist[32] = "";
 char songAnnouncementTitle[48] = "";
+
+// Large pop-up for a command that failed. Any button closes it.
+static constexpr uint32_t ALERT_MS = 5000;
+const char *alertTitle = "";
+const char *alertLine1 = "";
+const char *alertLine2 = "";
+uint32_t alertStartMs = 0;
+bool alertActive = false;
+bool alertDrawn = false;
 
 bool displayIsInverted() {
     if (remoteDisplayMode == REMOTE_DISPLAY_INVERTED) return true;
@@ -1134,6 +1143,7 @@ String masterBeaconPacket() {
 
 void becomeMaster();
 bool loraSend(const String &payload, uint32_t reserveMs = 0);
+void showAlert(const char *title, const char *line1, const char *line2 = "");
 void leaveCollar() {
     masterIsCollar = false;
     collarHasKey = false;
@@ -1581,11 +1591,12 @@ void sendToCollar(const String &command) {
     if (collarHasKey && !COLLARPET_LORA_KEY_SET) {
         linkNotice = "NEEDS KEY";
         hapticReject();
-        queueRedraw();
+        showAlert("NEEDS KEY", "This remote has no private key.", "Flash it with your key.");
         return;
     }
     if (commandCount >= COMMAND_QUEUE_LEN) {
         hapticReject();
+        showAlert("TOO FAST", "Commands are still waiting.", "Try again in a moment.");
         return;
     }
     commandQueue[commandCount++] = command;
@@ -1598,7 +1609,15 @@ void sendToCollar(const String &command) {
 
 void finishCommand(const char *notice) {
     Serial.printf("[COMMAND] %s: %s\n", commandQueue[0].c_str(), *notice ? notice : "confirmed");
-    if (*notice) hapticReject();
+    // SYNC and DIAG are sent by the remote itself, not by the wearer.
+    bool automatic = commandQueue[0] == "SYNC" || commandQueue[0] == "DIAG";
+    if (*notice && !automatic) {
+        hapticReject();
+        if (strcmp(notice, "PET OFFLINE") == 0) showAlert(notice, "The collar's Pi is not running.", "Only FIND, STEALTH, HAPTIC work.");
+        else if (strcmp(notice, "NO ANSWER") == 0) showAlert(notice, "The collar did not reply.", "Out of range or switched off?");
+        else if (strcmp(notice, "REFUSED") == 0) showAlert(notice, "The collar refused this.", "Is STEALTH switched on?");
+        else showAlert(notice, "This command was not sent.");
+    }
     if (strcmp(linkNotice, notice) != 0) {
         linkNotice = notice;
         queueRedraw();
@@ -2313,7 +2332,46 @@ void drawSongAnnouncement() {
     display.update();
 }
 
+void showAlert(const char *title, const char *line1, const char *line2) {
+    if (terminalScreenLocked || powerScreenMode != POWER_SCREEN_NONE) return;
+    alertTitle = title;
+    alertLine1 = line1;
+    alertLine2 = line2;
+    alertStartMs = millis();
+    alertDrawn = false;
+    alertActive = true;
+    queueRedraw();
+}
+
+void closeAlert() {
+    if (!alertActive) return;
+    alertActive = false;
+    queueRedraw();
+}
+
+void drawAlert() {
+    display.setRotation(Display_orientation);
+    display.fillScreen(displayFg());
+    display.setTextColor(displayBg());
+    display.setTextSize(3);
+    display.setCursor((250 - (int)strlen(alertTitle) * 18) / 2, 18);
+    display.print(alertTitle);
+    display.setTextSize(1);
+    display.drawLine(15, 52, 235, 52, displayBg());
+    display.setCursor((250 - (int)strlen(alertLine1) * 6) / 2, 66); display.print(alertLine1);
+    display.setCursor((250 - (int)strlen(alertLine2) * 6) / 2, 82); display.print(alertLine2);
+    display.setCursor(74, 108); display.print("Any button: OK");
+    display.update();
+    alertDrawn = true;
+    alertStartMs = millis();  // the full time counts from when it is visible
+    Serial.print("[DISPLAY] alert: "); Serial.println(alertTitle);
+}
+
 void drawRemoteScreen() {
+    if (alertActive && powerScreenMode == POWER_SCREEN_NONE) {
+        if (!alertDrawn) drawAlert();
+        return;
+    }
     if (songAnnouncementUntilMs && (int32_t)(songAnnouncementUntilMs - millis()) > 0) { drawSongAnnouncement(); return; }
     if (powerScreenMode != POWER_SCREEN_NONE) { drawPowerScreen(powerScreenMode); return; }
     if (menuActive) { drawMenuScreen(); return; }
@@ -2386,7 +2444,14 @@ void parseCommand(String value) {
     if (value.length() == 0) return;
 
     if (value == "C") {
-        queueRedraw();
+        // The Pi repeats its state every 2 s. Redraw only when something
+        // visible has changed; the diagnostic pages show live values.
+        static String lastShown;
+        String shown = loraStatePacket();
+        if (shown != lastShown || (menuActive && isDiagnosticPage(menuPage))) {
+            lastShown = shown;
+            queueRedraw();
+        }
         bleStatePending = true;
         return;
     }
@@ -2559,18 +2624,20 @@ void notifyPiCommand(const String &command) {
             sendToCollar(command);
         } else if (loraOK && masterId[0]) {
             loraSend("CP1|CMD|" + String(remoteId) + "|" + command);
+        } else {
+            hapticReject();
+            showAlert("NO COLLAR", "This remote is not connected.", "Still searching for the collar.");
         }
         return;
     }
 
     // Until the Pi explicitly grants ROLE|MASTER, do not pretend to own the
     // collar connection.
-    if (remoteRole != ROLE_MASTER) {
+    if (remoteRole != ROLE_MASTER || !bleClientConnected || commandCharacteristic == nullptr) {
         hapticReject();
+        showAlert("NO COLLAR", "This remote is not connected.", "Still searching for the collar.");
         return;
     }
-
-    if (!bleClientConnected || commandCharacteristic == nullptr) return;
 
     commandCharacteristic->setValue(command.c_str());
     commandCharacteristic->notify();
@@ -3016,6 +3083,12 @@ void serviceButtonEvents() {
     ButtonEventType eventType = BUTTON_EVENT_NONE;
 
     while (xQueueReceive(buttonEventQueue, &eventType, 0) == pdTRUE) {
+        // The first press only closes the pop-up: the menu behind it is hidden.
+        if (alertActive && alertDrawn && powerScreenMode == POWER_SCREEN_NONE) {
+            closeAlert();
+            hapticClick();
+            continue;
+        }
         switch (eventType) {
             case BUTTON_EVENT_BOOT_SHORT:
                 handleButtonRelease("BOOT", true, 0, false);
@@ -3222,6 +3295,8 @@ void loop() {
 
         drawRemoteScreen();
     }
+
+    if (alertActive && alertDrawn && millis() - alertStartMs >= ALERT_MS) closeAlert();
 
     if (songAnnouncementUntilMs && !songAnnouncementExpiredHandled &&
         (int32_t)(millis() - songAnnouncementUntilMs) >= 0) {
