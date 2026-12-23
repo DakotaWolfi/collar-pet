@@ -29,3 +29,7 @@ Thumbs.db
 
 # LoRa network key (never commit the real one)
 collarpet_secrets.h
+
+# Compiled firmware contains the private LoRa key
+/remote/collarpet_remote/build/
+/esp32/collarpet_esp32/build/

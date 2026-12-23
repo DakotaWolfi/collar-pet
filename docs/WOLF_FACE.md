@@ -31,4 +31,5 @@ A face with the name of a mood is used for that mood. `REASONS` connects a face 
 
 - The expression varies a little with each new thought, so it needs no e-paper refreshes of its own.
 - If drawing fails, the finished picture is shown instead. `COLLARPET_FACES=drawings` always uses the pictures.
-- The remotes and the shutdown and reboot screens still use the finished pictures.
+- The remotes (from 5.4.0) have the same faces as bitmaps. After changing `FACES`, run `python tools/make_remote_faces.py` and flash them.
+- The shutdown and reboot screens still use the finished pictures.

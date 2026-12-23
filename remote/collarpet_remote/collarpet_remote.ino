@@ -15,7 +15,7 @@
 #include <Wire.h>
 #include "collarpet_lora.h"
 
-static const char *REMOTE_VERSION = "5.3.1";
+static const char *REMOTE_VERSION = "5.4.0";
 
 #define ENABLE_NEOPIXELS 1
 #define ENABLE_LOCAL_BH1750 0
@@ -402,6 +402,32 @@ struct DisplayCommand {
 };
 
 QueueHandle_t displayQueue;
+
+// The panel stays in fast mode. Each fast refresh leaves a faint shadow, so once
+// in a while a full, flashing refresh cleans it. Not while somebody uses the menu.
+static constexpr uint16_t CLEAN_AFTER_FAST = 20;
+static constexpr uint32_t CLEAN_MIN_MS = 15UL * 60UL * 1000UL;
+static constexpr uint32_t CLEAN_MAX_MS = 60UL * 60UL * 1000UL;
+bool panelFastMode = false;
+uint16_t fastRefreshes = 0;
+uint32_t panelCleanedMs = 0;
+
+void refreshPanel(bool mayClean = false) {
+    if (panelFastMode && mayClean) {
+        uint32_t age = millis() - panelCleanedMs;
+        if (age >= CLEAN_MAX_MS || (fastRefreshes >= CLEAN_AFTER_FAST && age >= CLEAN_MIN_MS)) {
+            display.fastmodeOff();
+            display.update();
+            display.fastmodeOn();
+            fastRefreshes = 0;
+            panelCleanedMs = millis();
+            Serial.println("[DISPLAY] panel cleaned");
+            return;
+        }
+    }
+    display.update();
+    if (panelFastMode) fastRefreshes++;
+}
 
 const unsigned char *findFaceExact(const char *name) {
     for (size_t i = 0; i < FACE_COUNT; i++) {
@@ -2213,7 +2239,7 @@ void drawDiagnosticScreen() {
 
     display.setCursor(4, 112);
     display.print("hold USER: back");
-    display.update();
+    refreshPanel();
 }
 
 void drawMenuScreen() {
@@ -2286,7 +2312,7 @@ void drawMenuScreen() {
 
     display.setCursor(4, 111);
     display.print("B:nxt U:prv hB:OK hU:back");
-    display.update();
+    refreshPanel();
 }
 
 void drawPowerScreen(uint8_t mode) {
@@ -2339,7 +2365,7 @@ void drawPowerScreen(uint8_t mode) {
     }
 
     drawRemoteNumber(246, 6, 3);
-    display.update();
+    refreshPanel();
 }
 
 
@@ -2408,7 +2434,7 @@ void drawSongAnnouncement() {
     display.setCursor(22, 49); display.print(uiClip(String(songAnnouncementArtist), 20));
     display.setCursor(22, 72); display.print(uiClip(String(songAnnouncementTitle), 20));
     display.setCursor(22, 101); display.print(state.songConfidence); display.print("% MATCH");
-    display.update();
+    refreshPanel();
 }
 
 void showAlert(const char *title, const char *line1, const char *line2) {
@@ -2440,7 +2466,7 @@ void drawAlert() {
     display.setCursor((250 - (int)strlen(alertLine1) * 6) / 2, 66); display.print(alertLine1);
     display.setCursor((250 - (int)strlen(alertLine2) * 6) / 2, 82); display.print(alertLine2);
     display.setCursor(74, 108); display.print("Any button: OK");
-    display.update();
+    refreshPanel();
     alertDrawn = true;
     alertStartMs = millis();  // the full time counts from when it is visible
     Serial.print("[DISPLAY] alert: "); Serial.println(alertTitle);
@@ -2459,7 +2485,11 @@ void drawRemoteScreen() {
     display.fillScreen(displayBg());
     display.setTextColor(displayFg());
 
-    const unsigned char *bitmap = findFace(state.mood);
+    const unsigned char *bitmap = nullptr;
+    for (const FaceEntry &special : REASON_FACES) {
+        if (strcmp(special.name, state.reason) == 0) bitmap = special.bitmap;
+    }
+    if (!bitmap) bitmap = findFace(state.mood);
     if (bitmap) display.drawXBitmap(2, 14, bitmap, FACE_WIDTH, FACE_HEIGHT, displayFg());
 
     drawStatusBar();
@@ -2501,7 +2531,7 @@ void drawRemoteScreen() {
         if (state.stealth) { display.setCursor(x, 81); display.print("STEALTH"); }
     }
 
-    display.update();
+    refreshPanel(true);
 
     Serial.print("[DISPLAY] mood="); Serial.print(state.mood);
     Serial.print(" activity="); Serial.print(state.activity);
@@ -3327,6 +3357,8 @@ void setup() {
     drawRemoteScreen();
 
     display.fastmodeOn();
+    panelFastMode = true;
+    panelCleanedMs = millis();
     Serial.println("[DISPLAY] fast mode enabled");
 
     BLEDevice::init(DEVICE_NAME);
