@@ -19,7 +19,10 @@ static const char *REMOTE_VERSION = "5.1.0";
 
 #define ENABLE_NEOPIXELS 1
 #define ENABLE_LOCAL_BH1750 0
+// E-paper version: 1 = Vision Master E213 V1.1 (newer remotes), 0 = V1.0 (older remote)
+#ifndef HW_Version11
 #define HW_Version11 1
+#endif
 
 #if ENABLE_NEOPIXELS
 #include <Adafruit_NeoPixel.h>

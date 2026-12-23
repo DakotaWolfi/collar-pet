@@ -18,7 +18,9 @@ void setup() {
 #endif
   Serial.begin(115200);
 #if ARDUINO_USB_MODE
-  Serial.setTxTimeoutMs(0);  // never wait for a USB host that is not reading
+  // Do not wait for a USB host that is not reading. It must not be 0: the core
+  // counts down from this value, so 0 wraps around and waits for ever.
+  Serial.setTxTimeoutMs(1);
 #endif
   delay(300);
 

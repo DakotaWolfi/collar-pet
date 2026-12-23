@@ -37,7 +37,7 @@ void usePiLink(Stream *source) {
   piHandshake = false;
 #if ARDUINO_USB_MODE
   // As the Pi link, USB may wait a moment for space. As a console it must not.
-  Serial.setTxTimeoutMs(source == &Serial ? 20 : 0);
+  Serial.setTxTimeoutMs(source == &Serial ? 20 : 1);  // never 0, see setup()
 #endif
   Serial.println(source == &Serial ? "[LINK] Pi is on USB now" : "[LINK] Pi is on the UART now");
 }

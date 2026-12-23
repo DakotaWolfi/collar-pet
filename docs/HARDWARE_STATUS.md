@@ -6,6 +6,8 @@ The current physical build still relies heavily on development boards, perfboard
 
 ## LoRa module
 
+**Known fault (2026-12-23):** on the prototype, the MOSI wire (GPIO 11) does not reach the LoRa module. The other six signal wires and the module itself answer correctly. Until this is repaired, a remote connected over Bluetooth acts as the bridge for the other remotes.
+
 The collar now has an HT-RA62 (SX1262) LoRa module on the ESP32-S3. It is hand-wired, see the [pin map](ESP32_COPROCESSOR.md#pin-map). The published schematics and PCB files do not include it yet.
 
 For the first integrated PCB:
