@@ -31,6 +31,6 @@ According to the [Radxa documentation for the same chip](https://docs.radxa.com/
 
 ## What is unknown
 
-- Whether the system image on the collar contains the NPU driver. Check with `python3 npu_check.py` ([tools/npu_check.py](../tools/npu_check.py)). It only reads.
+- Whether a model really runs. The system image on the collar has the driver (`/dev/vipcore`, kernel 6.6.98-sun60iw2) and the library `libVIPhal.so`; the test program `vpm_run` is missing. Check with `python3 npu_check.py` ([tools/npu_check.py](../tools/npu_check.py)). It only reads.
 - Speed and heat on the real board. The sources above give no measured times.
 - Kernel support: the NPU depends on the manufacturer's kernel, so do not change the image of a working collar for this. Use a second SD card.

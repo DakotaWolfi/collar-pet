@@ -15,7 +15,7 @@
 - It never opens a Bluetooth connection. Gear moves only in active mode, as before.
 - Thoughts change together with the clock. In a simulated quiet evening the display changes about 80 times per hour instead of 60.
 - Stealth hides thoughts and greetings.
-- With PetMind in `LIVE` mode the neural network chooses the mood. Thoughts, bond and gear still work, wandering moods and reactions do not.
+- With PetMind in `LIVE` mode the neural network chooses the mood. Petting and greetings interrupt it for a few seconds. Music and wandering moods only step in while the network says idle (music also when sleepy), which is about nine times out of ten on the collar.
 - Age, bond and the badges that were met are stored in `state/pet_memory.json`.
 
 Switch everything off with `COLLARPET_LIFE=0` in the environment of the service.

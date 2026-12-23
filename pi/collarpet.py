@@ -95,7 +95,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.10.0-alive"
+VERSION = "9.10.1-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -4418,6 +4418,14 @@ def update_world():
     mood = "idle"
     reason = "quiet"
 
+    life = mind.life
+    event_mood = event_reason = music_mood = music_reason = None
+    if LIFE_ENABLED:
+        event_mood, event_reason = life.reacting(now)
+        if audio.available and audio.music:
+            known = bool(audio.song_title and now - audio.song_last_seen <= 30.0)
+            music_mood, music_reason = ("happy", "knows this song") if known else ("listening", "hearing music")
+
     # Hard rules are intentionally few. Neural PetMind gets to own ordinary
     # personality, but stealth and a close fox beacon are authoritative.
     if STEALTH:
@@ -4426,21 +4434,29 @@ def update_world():
     elif primary and primary.is_beacon and primary.rssi >= -55:
         mood = "foxfound"
         reason = "fox beacon"
+    elif event_mood:
+        # Being petted or meeting somebody: a few seconds, also over the network.
+        mood = event_mood
+        reason = event_reason
     elif petmind_mode() == "LIVE" and neural.available and neural.confidence >= NEURAL_MIN_CONFIDENCE:
         mood = neural.held_expression
         reason = f"neural {neural.confidence:.0%}"
+        # On the collar the network says idle or sleepy nine times out of ten.
+        # Only then may music and wandering moods speak up.
+        if music_mood and mood in ("idle", "sleepy"):
+            mood, reason = music_mood, music_reason
+        elif LIFE_ENABLED and mood == "idle":
+            drift, drift_reason = life.drifting(now, mind.boredom, datetime.now().hour)
+            if drift:
+                mood, reason = drift, drift_reason
     else:
-        life = mind.life
-        mind_mood, mind_reason = life.reacting(now) if LIFE_ENABLED else (None, None)
-        if not mind_mood:
-            mind_mood, mind_reason = mind.suggested_mood()
+        mind_mood, mind_reason = mind.suggested_mood()
         if mind_mood:
             mood = mind_mood
             reason = mind_reason
-        elif LIFE_ENABLED and audio.available and audio.music:
+        elif music_mood:
             # Before the darkness rule: nobody sleeps at a party.
-            known = bool(audio.song_title and now - audio.song_last_seen <= 30.0)
-            mood, reason = ("happy", "knows this song") if known else ("listening", "hearing music")
+            mood, reason = music_mood, music_reason
         elif lux is not None and lux < DARK_LUX:
             mood = "sleep"
             reason = "dark fallback"

@@ -191,6 +191,30 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         cp.display_signatures()
         self.assertEqual((cp.world.mood, cp.world.thought), ("sleepy", ""))
 
+    def test_the_network_keeps_its_opinion(self):
+        cp = self.cp
+        cp.neural.available, cp.neural.confidence = True, 0.8
+        self.addCleanup(cp.neural.__init__)
+        with mock.patch.object(cp, "petmind_mode", return_value="LIVE"), mock.patch.object(cp, "update_neural"):
+            def mood(expression):
+                cp.neural.held_expression = expression
+                cp.update_world()
+                return cp.world.mood, cp.world.reason
+            self.assertEqual(mood("idle"), ("idle", "neural 80%"))
+            cp.audio.available = cp.audio.music = True
+            self.assertEqual(mood("sleepy"), ("listening", "hearing music"))
+            self.assertEqual(mood("suspicious"), ("suspicious", "neural 80%"))
+            cp.audio.music = False
+            cp.mind.life.next_drift = 0.0
+            self.assertEqual(mood("idle")[1], "daydreaming")
+            self.assertEqual(mood("startled")[0], "startled")
+            cp.mind.life.attention(cp.time.monotonic())
+            self.assertEqual(mood("suspicious"), ("happy", "being petted"))
+            cp.STEALTH = True
+            self.assertEqual(mood("idle"), ("sleepy", "stealth"))
+            cp.STEALTH = cp.LIFE_ENABLED = False
+            self.assertEqual(mood("idle"), ("idle", "neural 80%"))
+
     def test_friend_returns_and_memory_file(self):
         cp = self.cp
         cp.mind.seen_devices.clear()
