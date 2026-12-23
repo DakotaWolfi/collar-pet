@@ -6,7 +6,7 @@ The current physical build still relies heavily on development boards, perfboard
 
 ## LoRa module
 
-**Known fault (2026-12-23):** on the prototype, the MOSI wire (GPIO 11) does not reach the LoRa module. The other six signal wires and the module itself answer correctly. Until this is repaired, a remote connected over Bluetooth acts as the bridge for the other remotes.
+**Repaired (2026-12-23):** the first HT-RA62 answered on SPI but never understood a command, although its wiring measured fine. A replacement module worked at once, so test a module before gluing it in. A loose SCL lead (GPIO 9) had also cut off the BMP280, IMU and DRV2605; all three are detected again. If the collar's radio ever fails, a remote connected over Bluetooth acts as the bridge for the others.
 
 The collar now has an HT-RA62 (SX1262) LoRa module on the ESP32-S3. It is hand-wired, see the [pin map](ESP32_COPROCESSOR.md#pin-map). The published schematics and PCB files do not include it yet.
 
