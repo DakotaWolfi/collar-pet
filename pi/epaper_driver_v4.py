@@ -11,7 +11,7 @@ class EPD(_drv.EPD):
     """CollarPet adapter for Waveshare 2.13 V4."""
     DRIVER_NAME = "V4"
 
-    def displayPartial(self, image, previous):
+    def displayPartial(self, image, previous=None):
         """Quick refresh. Call init() first.
 
         The controller only drives pixels that differ between its two memories:
@@ -20,6 +20,8 @@ class EPD(_drv.EPD):
         left black: heavy ghosting. There is no second reset here either, because
         it would undo the temperature sensor and source settings from init().
         """
+        if previous is None:                               # collarpet.py before 9.10.2
+            return super().displayPartial(image)
         self.send_command(0x3C); self.send_data(0x80)      # keep the border still
         for memory, picture in ((0x26, previous), (0x24, image)):
             self.SetWindow(0, 0, self.width - 1, self.height - 1)

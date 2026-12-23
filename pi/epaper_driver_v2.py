@@ -15,5 +15,5 @@ class EPD(_drv.EPD):
         # Normalize V2's init(update_mode) API to CollarPet's init().
         return super().init(self.FULL_UPDATE)
 
-    def displayPartial(self, image, previous):
+    def displayPartial(self, image, previous=None):
         return super().displayPartial(image)

@@ -149,6 +149,12 @@ class Epaper(unittest.TestCase):
         self.cp._epaper_show(second, full=False)
         self.assertEqual(wrong_pixels(ManufacturerEPD().getbuffer(second)), 0)
 
+    def test_older_runtime_can_use_the_new_driver(self):
+        epd = self.EPD()
+        epd.init()
+        epd.displayPartial(bytes(BYTES))
+        self.assertEqual(panel.memory[0x24], bytes(BYTES))
+
     def test_plan(self):
         cp, plan = self.cp, self.cp.EpaperPlan()
         self.assertEqual(plan.next(0, "a", 1), "full")
