@@ -1,0 +1,42 @@
+[Unit]
+Description=CollarPet runtime
+After=bluetooth.service local-fs.target
+Wants=bluetooth.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=jenna
+UMask=0002
+WorkingDirectory=/home/jenna/collarpet
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/home/jenna/e-Paper/RaspberryPi_JetsonNano/python/lib
+Environment=COLLARPET_ESP_PORT=/dev/ttyS7
+Environment=COLLARPET_AUDIO_DEVICE=hw:0,0
+Environment=COLLARPET_EPAPER=auto
+
+# Luma is part of the current CollarPet runtime.
+Environment=COLLARPET_LUMA=1
+Environment=COLLARPET_LUMA_MODEL=/home/jenna/collarpet/models/vosk-model-small-en-us-0.15
+Environment=COLLARPET_LUMA_MIN_CONFIDENCE=0.55
+
+# Wait for the Orange Pi UART used by the ESP32-S3.
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do [ -e /dev/ttyS7 ] && exit 0; sleep 1; done; echo /dev/ttyS7 missing >&2; exit 1'
+
+ExecStart=/home/jenna/mindtest/bin/python -u /home/jenna/collarpet/collarpet.py
+
+# CollarPet writes useful print/debug output here rather than relying on journal.
+StandardOutput=append:/home/jenna/collarpet/logs/collarpet-console.log
+StandardError=append:/home/jenna/collarpet/logs/collarpet-console.log
+
+Restart=always
+RestartSec=3
+WatchdogSec=20
+TimeoutStartSec=45
+TimeoutStopSec=10
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+[Unit]
+Description=CollarPet PT35 LAN discovery, status and rescue Wi-Fi
+After=NetworkManager.service network.target
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/collarpet-link/agent.py
+Restart=on-failure
+RestartSec=3
+User=root
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+

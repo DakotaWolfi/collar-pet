@@ -1,0 +1,12 @@
+# Limits the console log; without this it reached 969 MB.
+# copytruncate: systemd keeps the file open, so it must be emptied in place.
+/home/jenna/collarpet/logs/collarpet-console.log {
+    su root jenna
+    daily
+    maxsize 50M
+    rotate 3
+    compress
+    missingok
+    notifempty
+    copytruncate
+}

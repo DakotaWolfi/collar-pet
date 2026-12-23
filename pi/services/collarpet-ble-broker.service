@@ -1,0 +1,22 @@
+[Unit]
+Description=Shared CollarPet BLE scanner, connections and advertising
+After=bluetooth.service
+Wants=bluetooth.service
+Before=collarpet.service collarpet-link-agent.service
+
+[Service]
+Type=simple
+ExecStart=/opt/collarpet-ble/envs/bleak-3.0.2-hivvv29i/bin/python -u /usr/local/lib/collarpet-ble/broker.py
+User=root
+RuntimeDirectory=collarpet-ble
+RuntimeDirectoryMode=0700
+Restart=no
+TimeoutStopSec=65
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+

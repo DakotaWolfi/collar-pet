@@ -2,7 +2,7 @@
 
 Latest source sync from `temp resurces/current`:
 
-- Orange Pi runtime (`pi/`): CollarPet Linux Brain `9.6.0-lora` (based on `9.5.5-vu-gear`)
+- Orange Pi runtime (`pi/`): CollarPet Linux Brain `9.7.0-lora` (based on `9.5.8-audio-speech-gate`)
 - PetMind model resources (`pi/brain/`): V0.1 and V0.3 files synced (including 28-feature V0.3 schema/model artifacts)
 - Remote firmware (`remote/collarpet_remote/`): 5.1.0, direct LoRa link to the collar (based on `collarpet_remote_network_v4_6_0_active_gear`)
 - ESP32-S3 coprocessor (`esp32/collarpet_esp32/`): 2.7, LoRa node (based on the modular `CollarPet_ESP32S3_v2_5`)

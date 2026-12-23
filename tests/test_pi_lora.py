@@ -278,6 +278,28 @@ class PiLoRa(unittest.IsolatedAsyncioTestCase):
         self.assertLess(max(f.stat().st_size for f in files), 2200)
         self.assertIn('"number": 399', cp.EVENT_FILE.read_text())
 
+    async def test_missing_sensors_do_not_break_the_remotes(self):
+        await self.line("SENS 50.0 nan nan")        # the live remote link crashed on this
+        self.assertEqual(self.cp.esp.light_lux, 50.0)
+        self.assertIsNone(self.cp.esp.temp_c)
+        self.assertIsNone(self.cp.esp.pressure_hpa)
+        await self.line("IMU nan nan nan 0 0 0 0 0 NORMAL")
+        self.assertEqual(self.cp.esp.accel_g, (0.0, 0.0, 1.0))
+
+    async def test_private_addresses_are_not_in_the_repository(self):
+        for path in list(PI.rglob("*.py")) + list(PI.rglob("*.service")):
+            found = re.findall(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b", path.read_text(encoding="utf-8"))
+            self.assertEqual([x for x in found if len(set(x.split(":"))) > 1], [], path.name)
+
+    async def test_song_matcher_mode_survives_a_restart(self):
+        cp = self.cp
+        cp.remote_command_handler(None, b"AUDIO|MATCHER|OFF")
+        self.assertFalse(cp.audio_matcher_active())
+        cp.AUDIO_MATCHER_MODE = "AUTO"
+        cp.load_runtime_settings()
+        self.assertEqual(cp.AUDIO_MATCHER_MODE, "OFF")
+        cp.AUDIO_MATCHER_MODE = "AUTO"
+
     async def test_tempo_detection(self):
         envelope = [0.5 + 0.4 * math.sin(i * 2 * math.pi / 16) for i in range(93)]
         self.assertGreater(self.cp._audio_periodicity(envelope), 0.95)

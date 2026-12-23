@@ -71,6 +71,7 @@ import serial
 import lora_link
 import music_feel
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+from iledcolor_collar import IledColorPanel
 
 try:
     from luma_voice import LumaVoice
@@ -92,7 +93,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.6.0-lora"
+VERSION = "9.7.0-lora"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -129,6 +130,14 @@ SONG_REARM_SECONDS = 12.0
 
 EF28_MFG_ID = 0x28EF
 DISPLAY_PRIORITY = "BADGES"   # BADGES / BEACONS / STRONGEST / AUTO
+
+# COLLARPET_RGB_COLLAR_V1
+RGB_COLLAR_ENABLED = os.environ.get("COLLARPET_RGB_COLLAR_ENABLE", "1").lower() not in ("0", "false", "no", "off")
+RGB_COLLAR_ADDRESS = os.environ.get("COLLARPET_RGB_COLLAR_ADDRESS", "").strip()  # or state/rgb_collar_address
+RGB_COLLAR_BRIGHTNESS = max(1, min(100, int(os.environ.get("COLLARPET_RGB_COLLAR_BRIGHTNESS", "25"))))
+RGB_COLLAR_ROTATE = int(os.environ.get("COLLARPET_RGB_COLLAR_ROTATE", "0")) % 4
+RGB_COLLAR_RECONNECT_SECONDS = max(2.0, float(os.environ.get("COLLARPET_RGB_COLLAR_RECONNECT", "8")))
+RGB_COLLAR_REFRESH_SECONDS = max(0.5, float(os.environ.get("COLLARPET_RGB_COLLAR_REFRESH", "1")))
 
 # Tail/Ears UI state. The BLE gear manager will update the *_CONNECTED flags
 # when that integration is enabled. Keeping these fields in the remote protocol
@@ -297,7 +306,10 @@ GEAR_FILE = STATE_DIR / "gear.json"
 # Neural PetMind.  The model is deliberately advisory: deterministic safety
 # rules remain authoritative.
 BRAIN_DIR = BASE_DIR / "brain"
-NEURAL_MODEL_FILE = BRAIN_DIR / "petmind_v0_1.onnx"
+# COLLARPET_PETMIND_V0_3_SHADOW_V1
+NEURAL_MODEL_FILE = BRAIN_DIR / "petmind_v0_3.onnx"
+PETMIND_MODE_FILE = Path("/etc/collarpet/petmind_mode")
+PETMIND_SHADOW_LOG_INTERVAL = 10.0
 NEURAL_INTERVAL = 0.50
 NEURAL_MIN_CONFIDENCE = 0.28
 EXPRESSION_HOLD_SECONDS = 4.0
@@ -325,13 +337,20 @@ REMOTE_TRANSPORT = os.environ.get("COLLARPET_REMOTE_TRANSPORT", "auto").strip().
 
 
 sys.path.insert(0, str(BRAIN_DIR))
+_brain_import_error_text = ""
 try:
-    from petmind_nn_v0_1 import NeuralPetMind
-    BRAIN_IMPORT_ERROR = None
-except Exception as _brain_import_error:
+    from petmind_nn_v0_3 import NeuralPetMind
+except Exception as e:
     NeuralPetMind = None
-    BRAIN_IMPORT_ERROR = _brain_import_error  # Python drops the name above after this block
+    _brain_import_error_text = str(e)
 
+
+def petmind_mode():
+    try:
+        mode = PETMIND_MODE_FILE.read_text(encoding="utf-8").strip().upper()
+        return mode if mode in ("SHADOW", "LIVE") else "SHADOW"
+    except Exception:
+        return "SHADOW"
 
 
 # ---------------------------------------------------------------------------
@@ -967,18 +986,23 @@ def _song_buffer_add(samples):
 
 
 class SongConfirmation:
+    # Three strong hits inside 10 s. One weak/no-match scan no longer erases progress.
     def __init__(self):self.reset()
-    def reset(self):self.uuid="";self.first=0.0;self.last=0.0;self.count=0;self.seq=-1
+    def reset(self):self.uuid="";self.hits=[];self.last=0.0;self.seq=-1
+    @property
+    def count(self):return len(self.hits)
+    def expire(self, now):
+        self.hits=[t for t in self.hits if now-t<=10.0]
+        if not self.hits:self.uuid="";self.last=0.0
     def accept(self, match, eligible, same_locked, captured_at, seq):
-        if not eligible:
-            self.reset();return False
         if same_locked:
-            self.reset();return True
+            self.reset();return bool(eligible)
         if seq<=self.seq:return False
-        if match["uuid"]!=self.uuid or captured_at-self.last>SONG_CONFIRM_MAX_GAP:
-            self.reset();self.uuid=match["uuid"];self.first=captured_at
-        self.last=captured_at;self.seq=seq;self.count+=1
-        return self.count>=3 and captured_at-self.first>=SONG_WINDOW_SECONDS
+        self.seq=seq;self.expire(captured_at)
+        if not eligible:return False
+        if match["uuid"]!=self.uuid:self.uuid=match["uuid"];self.hits=[]
+        self.last=captured_at;self.hits.append(captured_at);self.expire(captured_at)
+        return len(self.hits)>=3
 
 async def song_match_task():
     """Submit work and consume SongDB-v3 results without blocking the event loop."""
@@ -1031,9 +1055,11 @@ async def song_match_task():
                         )
                         captured_at=float(msg.get("captured_at",0.0))
                         window_ok=(0.0<=now-captured_at<=SONG_RESULT_MAX_AGE and float(msg.get("window_dbfs",-240.0))>=SONG_AUDIO_GATE_DBFS)
-                        eligible=bool(audio_fresh and audible and window_ok and match["votes"]>=min_votes and runner_ok)
+                        matcher_enabled = audio_matcher_active()
+                        eligible=bool(matcher_enabled and audio_fresh and audible and window_ok and match["votes"]>=min_votes and runner_ok)
                         accepted=confirmation.accept(match,eligible,same_locked_song,captured_at,int(msg.get("seq",-1)))
                         reasons=[]
+                        if not matcher_enabled:reasons.append('matcher gated')
                         if not audio_fresh:reasons.append('audio stale')
                         if not audible:reasons.append('below audio gate')
                         if not window_ok:reasons.append('window quiet or result stale')
@@ -1091,7 +1117,7 @@ async def song_match_task():
                                 f'audio={audio.dbfs:.1f}dBFS fresh={audio_fresh} window_ok={window_ok} confirm={confirmation.count}'
                             )
                     else:
-                        confirmation.reset()
+                        confirmation.expire(now)
                         # Do not stay mysteriously silent while debugging SongDB.
                         # This is only one line per worker result (~2 s cadence).
                         print(
@@ -1115,6 +1141,11 @@ async def song_match_task():
 
         audio_fresh = audio.available and audio.last_update and (now - audio.last_update <= AUDIO_STALE_SECONDS)
         audible = audio.dbfs >= SONG_AUDIO_GATE_DBFS
+        matcher_enabled = audio_matcher_active()
+        if not matcher_enabled:
+            confirmation.reset()
+            if AUDIO_MATCHER_MODE == "OFF":
+                _song_buffer_clear()
         if not audio_fresh or not audible:
             confirmation.reset()
             _song_buffer_clear()
@@ -1125,7 +1156,7 @@ async def song_match_task():
                 audio.song_confidence = 0.0
 
         enough = _song_audio_frames >= int(AUDIO_RATE * max(5.0, SONG_WINDOW_SECONDS - 0.5))
-        if audio_fresh and audible and enough and now - _song_last_submit >= SONG_MATCH_INTERVAL and _song_worker_in is not None:
+        if matcher_enabled and audio_fresh and audible and enough and now - _song_last_submit >= SONG_MATCH_INTERVAL and _song_worker_in is not None:
             _song_last_submit = now
             _song_job_seq += 1
             try:
@@ -1148,7 +1179,12 @@ class AudioState:
     level: float = 0.0
     peak_level: float = 0.0
     music_confidence: float = 0.0
+    music_raw_confidence: float = 0.0
     speech_confidence: float = 0.0
+    background_noise_confidence: float = 0.0
+    spectral_stability: float = 0.0
+    level_variation_db: float = 0.0
+    audio_class: str = "quiet"
     rhythmicity: float = 0.0
     spectral_flatness: float = 1.0
     spectral_flux: float = 0.0
@@ -1428,6 +1464,8 @@ remote = RemoteMirrorState()
 remote_ble_device = None
 lora = lora_link.LoRaState()
 neural_brain = None
+_petmind_shadow_last_log = 0.0
+_petmind_shadow_last_expression = ""
 
 if NeuralPetMind is not None and NEURAL_MODEL_FILE.exists():
     try:
@@ -1440,7 +1478,7 @@ if NeuralPetMind is not None and NEURAL_MODEL_FILE.exists():
 else:
     neural.last_error = (
         f"model missing: {NEURAL_MODEL_FILE}" if NeuralPetMind is not None
-        else f"brain import failed: {BRAIN_IMPORT_ERROR}"
+        else f"brain import failed: {_brain_import_error_text}"
     )
     LOGGER.warning("Neural PetMind unavailable: %s", neural.last_error)
 
@@ -1466,13 +1504,28 @@ VU_SENSITIVITIES = ("LOW", "NORMAL", "HIGH")
 VU_PALETTES = ("AUTO", "CLASSIC", "OCEAN", "SUNSET", "PLASMA", "MONO", "FIRE", "ICE", "RAINBOW")
 VU_PALETTE = "AUTO"
 
+# Song fingerprinting control:
+#   AUTO = only fingerprint while the music detector is actually in MUSIC state
+#   ON   = fingerprint any audible audio (diagnostic / forced recognition)
+#   OFF  = never submit fingerprint jobs
+AUDIO_MATCHER_MODE = "AUTO"
+
+def audio_matcher_active():
+    if AUDIO_MATCHER_MODE == "OFF":
+        return False
+    if AUDIO_MATCHER_MODE == "ON":
+        return True
+    return bool(audio.music)
+
 def load_runtime_settings():
-    global COLLAR_LED_PERCENT, VU_MODE, VU_SENS, VU_PALETTE
+    global COLLAR_LED_PERCENT, VU_MODE, VU_SENS, VU_PALETTE, AUDIO_MATCHER_MODE
     try:
         data = json.loads(SETTINGS_FILE.read_text())
         if data.get("vu_mode") in ("AUTO","ALWAYS","OFF"):VU_MODE=data["vu_mode"]
         if data.get("vu_sens") in ("LOW","NORMAL","HIGH"):VU_SENS=data["vu_sens"]
         if data.get("vu_palette") in VU_PALETTES:VU_PALETTE=data["vu_palette"]
+        if data.get("audio_matcher_mode") in ("AUTO","ON","OFF"):
+            AUDIO_MATCHER_MODE=data["audio_matcher_mode"]
         COLLAR_LED_PERCENT = max(0, min(100, int(data.get("collar_led_percent", COLLAR_LED_PERCENT))))
     except Exception:
         pass
@@ -1485,6 +1538,7 @@ def save_runtime_settings():
             "version": 1,
             "collar_led_percent": int(COLLAR_LED_PERCENT),
             "vu_mode":VU_MODE,"vu_sens":VU_SENS,"vu_palette":VU_PALETTE,
+            "audio_matcher_mode":AUDIO_MATCHER_MODE,
             "saved": datetime.now().isoformat(timespec="seconds"),
         }, indent=2))
         tmp.replace(SETTINGS_FILE)
@@ -2423,6 +2477,11 @@ def ble_detection_callback(device, advertisement_data):
             or ""
         )
         service_uuids = [u.lower() for u in (getattr(advertisement_data, "service_uuids", None) or [])]
+        if petmind_training_recorder is not None:
+            marker = (getattr(advertisement_data, "manufacturer_data", None) or {}).get(0xFFFF)
+            if marker is not None and petmind_training_recorder.handle_ble(marker, address):
+                return
+
 
         # Our own gear/display should not count as anonymous RF environment
         # texture.  Remember the BLEDevice object for remote_mirror_task().
@@ -2913,7 +2972,7 @@ async def remote_rescue_wifi():
 
 def remote_command_handler(sender, data):
     """Handle menu/remote-control notifications from the Heltec."""
-    global STEALTH, COLLAR_LED_PERCENT, GEAR_MAIN_ENABLED, TAIL_ENABLED, VU_MODE, VU_SENS, VU_PALETTE
+    global STEALTH, COLLAR_LED_PERCENT, GEAR_MAIN_ENABLED, TAIL_ENABLED, VU_MODE, VU_SENS, VU_PALETTE, AUDIO_MATCHER_MODE
 
     try:
         command = bytes(data).decode("utf-8", errors="ignore").strip()
@@ -2926,6 +2985,13 @@ def remote_command_handler(sender, data):
     print(f"[REMOTE CMD] {command}")
     parts = command.split("|")
 
+    # COLLARPET_RGB_MENU_COMMAND_V1
+    if parts and parts[0]=="RGBCOLLAR":
+        try:rgb_menu_command(parts[1:])
+        except Exception as exc:LOGGER.warning("[RGBCOLLAR] menu command failed: %r",exc)
+        return
+
+
     if len(parts)==3 and parts[0]=="VU":
         if parts[1]=="MODE" and parts[2] in ("AUTO","ALWAYS","OFF"):
             VU_MODE=parts[2];save_runtime_settings()
@@ -2934,6 +3000,18 @@ def remote_command_handler(sender, data):
             VU_SENS=parts[2];save_runtime_settings()
         elif parts[1]=="PALETTE" and parts[2] in VU_PALETTES:
             VU_PALETTE=parts[2];save_runtime_settings()  # esp_state_task sends it
+        return
+
+    if len(parts)==3 and parts[0]=="AUDIO" and parts[1]=="MATCHER":
+        requested=parts[2].upper()
+        if requested in ("AUTO","ON","OFF"):
+            AUDIO_MATCHER_MODE=requested
+            if requested=="OFF":
+                _song_buffer_clear()
+                audio.song_uuid=""; audio.song_artist=""; audio.song_title=""; audio.song_confidence=0.0
+            save_runtime_settings()
+            print(f"[AUDIO] song matcher -> {AUDIO_MATCHER_MODE}")
+            log_event("audio_matcher_mode", mode=AUDIO_MATCHER_MODE)
         return
 
     if len(parts) >= 2 and parts[0] == "STEALTH":
@@ -3067,6 +3145,10 @@ def remote_command_handler(sender, data):
         asyncio.create_task(remote_rescue_wifi())
         return
 
+    if parts and parts[0] == "TRAIN" and petmind_training_recorder is not None:
+        if petmind_training_recorder.handle_remote(parts):
+            return
+
     if len(parts) >= 2 and parts[0] == "POWER":
         action = parts[1].upper()
         if action in ("SHUTDOWN", "REBOOT"):
@@ -3153,15 +3235,23 @@ async def remote_mirror_task():
             continue
 
         try:
-            print(f"[REMOTE] reserving BLE adapter for {remote.address or getattr(device, 'address', '?')}...")
-            ble_pause_requested.set()
-            try:
-                await asyncio.wait_for(ble_scanner_paused.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                print("[REMOTE] scanner pause timed out; trying connection anyway")
+            # COLLARPET_SHARED_BLE_SCANFIX_V1
+            # With the shared BLE broker, keep our environmental scan subscription
+            # alive. The broker itself briefly stops the physical BlueZ scan only
+            # around Connect(), then resumes it while preserving subscribers.
+            if not COLLARPET_SHARED_BLE:
+                print(f"[REMOTE] reserving BLE adapter for {remote.address or getattr(device, 'address', '?')}...")
+                ble_pause_requested.set()
+                try:
+                    await asyncio.wait_for(ble_scanner_paused.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    print("[REMOTE] scanner pause timed out; trying connection anyway")
 
-            # Give BlueZ a brief moment to finish StopDiscovery before Connect().
-            await asyncio.sleep(0.25)
+                # Direct-BLE fallback still needs the old StopDiscovery settling delay.
+                await asyncio.sleep(0.25)
+            else:
+                print("[REMOTE] shared BLE broker active; environmental scan remains subscribed")
+
             print(f"[REMOTE] connecting {remote.address or getattr(device, 'address', '?')}...")
 
             async with BleakClient(device) as client:
@@ -3665,9 +3755,19 @@ async def esp_state_task():
 # ---------------------------------------------------------------------------
 
 _audio_env = deque(maxlen=max(32, int(3.0 * AUDIO_RATE / AUDIO_CHUNK_FRAMES)))
+# Longer low-cost history used to distinguish changing music from stationary
+# machinery/HVAC hum.  We compare coarse spectral *shape* roughly one second
+# apart rather than adjacent FFTs, because adjacent music frames can also be
+# very similar.
+_AUDIO_HISTORY_HZ = AUDIO_RATE / max(1, AUDIO_CHUNK_FRAMES)
+_AUDIO_SHAPE_LAG = max(4, int(round(1.0 * _AUDIO_HISTORY_HZ)))
+_AUDIO_NOISE_HISTORY = max(32, int(round(3.0 * _AUDIO_HISTORY_HZ)))
+_audio_db_history = deque(maxlen=_AUDIO_NOISE_HISTORY)
+_audio_shape_history = deque(maxlen=_AUDIO_NOISE_HISTORY)
 _audio_prev_spectrum = None
 _audio_music_above_since = 0.0
 _audio_music_below_since = 0.0
+_audio_last_class = ""
 
 
 def _audio_norm_from_db(db, floor=-55.0, ceiling=-8.0):
@@ -3699,7 +3799,7 @@ def _audio_periodicity(values):
 
 def _process_audio_chunk(raw):
     """Update audio features from one S32_LE ALSA chunk."""
-    global _audio_prev_spectrum
+    global _audio_prev_spectrum, _audio_last_class
 
     if np is None:
         audio.last_error = "numpy unavailable"
@@ -3763,21 +3863,83 @@ def _process_audio_chunk(raw):
     tonal = max(0.0, min(1.0, 1.0 - flatness))
     sustained = min(1.0, sum(1 for v in _audio_env if v > 0.10) / max(1, len(_audio_env)) * 1.2)
 
-    # First-generation music detector: intentionally conservative. This can be
-    # swapped for an audio classifier later without changing the ESP protocol.
-    # Acoustic/microphone-friendly detector. The old detector put too much
-    # weight on rhythmicity, making sustained music struggle to ever reach the
-    # 0.70 enter threshold. Activity + spectral structure + sustained energy are
-    # now primary; rhythm remains useful evidence but is no longer mandatory.
-    music_conf = max(0.0, min(1.0,
+    # --- v9.5.7 stationary-background detector ---
+    # HVAC/fans fooled the old detector because they are audible, sustained and
+    # often tonal.  Their useful fingerprint is *stability over time*: similar
+    # spectral shape and very little level variation.  Build a small 24-band
+    # shape vector and compare it with ~1 second ago.
+    if s.size:
+        bands = np.array([float(np.mean(part)) for part in np.array_split(s, min(24, s.size))], dtype=np.float64)
+        bands /= max(float(np.linalg.norm(bands)), 1e-12)
+    else:
+        bands = np.zeros(1, dtype=np.float64)
+
+    spectral_stability = 0.0
+    if len(_audio_shape_history) >= _AUDIO_SHAPE_LAG:
+        old_shape = _audio_shape_history[-_AUDIO_SHAPE_LAG]
+        if old_shape.shape == bands.shape:
+            spectral_stability = max(0.0, min(1.0, float(np.dot(bands, old_shape))))
+    _audio_shape_history.append(bands)
+
+    _audio_db_history.append(max(-120.0, min(0.0, dbfs)))
+    if len(_audio_db_history) >= max(12, _AUDIO_SHAPE_LAG):
+        level_variation_db = float(np.std(np.asarray(_audio_db_history, dtype=np.float64)))
+    else:
+        level_variation_db = 9.0
+    level_stability = max(0.0, min(1.0, 1.0 - level_variation_db / 4.0))
+
+    # A high score means persistent stationary background, not merely "not music".
+    # Keep rhythm as a weak anti-noise clue; some HVAC has periodic compressor
+    # modulation, so rhythm alone must never rescue it as music.
+    background_noise_conf = max(0.0, min(1.0,
+        active * sustained * (
+            0.48 * spectral_stability +
+            0.38 * level_stability +
+            0.14 * (1.0 - rhythmicity)
+        )
+    ))
+
+    # Preserve the previous music estimator as the raw score so diagnostics can
+    # show whether noise suppression, rather than the basic detector, rejected it.
+    music_raw_conf = max(0.0, min(1.0,
         0.33 * active +
         0.28 * tonal +
         0.15 * rhythmicity +
         0.24 * sustained
     ))
 
+    # Only start penalising once stationary-background evidence is substantial.
+    # At 0.55 there is no penalty; at 1.0 the raw music score is reduced by 70%.
+    noise_excess = max(0.0, min(1.0, (background_noise_conf - 0.55) / 0.45))
+    music_conf = max(0.0, min(1.0, music_raw_conf * (1.0 - 0.70 * noise_excess)))
+
+    # Speech is dynamic but usually lacks a stable beat.  v9.5.7 checked the
+    # music threshold before speech, so ordinary talking around ~0.65 music
+    # confidence was labelled music-like.  Use level dynamics + weak rhythm as
+    # an entry veto, while allowing strongly rhythmic/high-confidence music
+    # through so vocals inside a song do not automatically become speech.
     speech_conf = max(0.0, min(1.0, active * (0.85 - 0.45 * rhythmicity)))
+    speech_like = bool(
+        speech_conf >= 0.36
+        and rhythmicity < 0.30
+        and level_variation_db >= 1.40
+        and music_raw_conf < 0.78
+        and background_noise_conf < 0.58
+    )
     sudden = peak_level > 0.82 and peak > max(0.035, rms * 4.5)
+
+    if dbfs < -58.0 or active < 0.05:
+        audio_class = "quiet"
+    elif background_noise_conf >= 0.62 and background_noise_conf > music_conf:
+        audio_class = "background"
+    elif speech_like:
+        audio_class = "speech/noise"
+    elif music_conf >= AUDIO_MUSIC_ENTER_CONF:
+        audio_class = "music-like"
+    elif speech_conf >= 0.38:
+        audio_class = "speech/noise"
+    else:
+        audio_class = "other"
 
     audio.available = True
     audio.rms = rms
@@ -3786,16 +3948,34 @@ def _process_audio_chunk(raw):
     audio.level = level
     audio.peak_level = peak_level
     audio.music_confidence = music_conf
+    audio.music_raw_confidence = music_raw_conf
     audio.speech_confidence = speech_conf
+    audio.background_noise_confidence = background_noise_conf
+    audio.spectral_stability = spectral_stability
+    audio.level_variation_db = level_variation_db
+    audio.audio_class = audio_class
     audio.rhythmicity = rhythmicity
     audio.spectral_flatness = flatness
     audio.spectral_flux = flux
     audio.sudden = sudden
 
+    if audio_class != _audio_last_class:
+        # Class transitions are useful while tuning but avoid per-chunk log spam.
+        print(
+            f"[AUDIOCLASS] {audio_class} raw_music={music_raw_conf:.2f} "
+            f"music={music_conf:.2f} bg={background_noise_conf:.2f} "
+            f"stable={spectral_stability:.2f} level_var={level_variation_db:.2f}dB"
+        )
+        _audio_last_class = audio_class
+
     # Cheap realtime path: only buffer audio with meaningful absolute energy.
     # Clear stale audio when capture is silent so an old song cannot linger in
     # the rolling fingerprint window.
-    if dbfs >= SONG_AUDIO_GATE_DBFS:
+    matcher_buffer_ok = (
+        AUDIO_MATCHER_MODE == "ON"
+        or (AUDIO_MATCHER_MODE == "AUTO" and audio_class == "music-like")
+    )
+    if matcher_buffer_ok and dbfs >= SONG_AUDIO_GATE_DBFS:
         _song_buffer_add(samples)
     else:
         _song_buffer_clear()
@@ -3806,6 +3986,36 @@ def _process_audio_chunk(raw):
 
 def _update_music_hysteresis(now):
     global _audio_music_above_since, _audio_music_below_since
+
+    # Background/quiet is authoritative.  v9.5.7 could correctly label HVAC as
+    # background while audio.music remained latched True because the confidence
+    # never fell all the way below the numeric exit threshold.  Drop the latch
+    # immediately so AUTO VU and AUTO song matching follow the classifier.
+    if audio.audio_class in ("background", "quiet"):
+        _audio_music_above_since = 0.0
+        _audio_music_below_since = 0.0
+        if audio.music:
+            audio.music = False
+            log_event("audio_music", active=False, confidence=round(audio.music_confidence, 3), reason=audio.audio_class)
+            print(f"[MUSIC] ended ({audio.audio_class})")
+        return
+
+    # Pure speech must never *start* music mode.  If music was already latched,
+    # require 1.5 s of continuous speech-like audio before dropping it; this
+    # keeps a short vocal-only passage inside real music from flickering VU off.
+    if audio.audio_class == "speech/noise":
+        _audio_music_above_since = 0.0
+        if not audio.music:
+            _audio_music_below_since = 0.0
+            return
+        if not _audio_music_below_since:
+            _audio_music_below_since = now
+        if now - _audio_music_below_since >= 1.5:
+            audio.music = False
+            _audio_music_below_since = 0.0
+            log_event("audio_music", active=False, confidence=round(audio.music_confidence, 3), reason="speech")
+            print("[MUSIC] ended (speech)")
+        return
 
     if audio.music_confidence >= AUDIO_MUSIC_ENTER_CONF:
         if not _audio_music_above_since:
@@ -3824,11 +4034,15 @@ def _update_music_hysteresis(now):
         _audio_music_above_since = 0.0
         if audio.music and now - _audio_music_below_since >= AUDIO_MUSIC_EXIT_SECONDS:
             audio.music = False
+            _audio_music_below_since = 0.0
             log_event("audio_music", active=False, confidence=round(audio.music_confidence, 3))
             print("[MUSIC] ended")
     else:
+        # Mid-band confidence is intentionally sticky only while already in music.
+        # It must not accumulate an enter timer.
         _audio_music_above_since = 0.0
-        _audio_music_below_since = 0.0
+        if not audio.music:
+            _audio_music_below_since = 0.0
 
 
 class VuMeter:
@@ -4036,6 +4250,11 @@ def neural_state_dict(now, items, gps_speed):
         "audio_peak": audio.peak_level,
         "audio_music": audio.music,
         "audio_music_confidence": audio.music_confidence,
+        "audio_music_raw_confidence": audio.music_raw_confidence,
+        "audio_background_noise_confidence": audio.background_noise_confidence,
+        "audio_spectral_stability": audio.spectral_stability,
+        "audio_level_variation_db": audio.level_variation_db,
+        "audio_class": audio.audio_class,
         "audio_speech_confidence": audio.speech_confidence,
         "audio_rhythmicity": audio.rhythmicity,
         "audio_spectral_flatness": audio.spectral_flatness,
@@ -4058,6 +4277,20 @@ def update_neural(now, items, gps_speed):
         neural.confidence = result.confidence
         neural.top = sorted(result.probabilities.items(), key=lambda kv: kv[1], reverse=True)[:4]
         neural.last_error = ""
+
+        global _petmind_shadow_last_log, _petmind_shadow_last_expression
+        mode = petmind_mode()
+        if mode == "SHADOW":
+            changed = result.expression != _petmind_shadow_last_expression
+            due = now - _petmind_shadow_last_log >= PETMIND_SHADOW_LOG_INTERVAL
+            if changed or due:
+                top_text = ", ".join(f"{name}={prob:.2f}" for name, prob in neural.top)
+                msg = f"[PETMIND] SHADOW prediction={result.expression} confidence={result.confidence:.1%} top={top_text}"
+                print(msg)
+                LOGGER.info(msg)
+                log_event("petmind_shadow", expression=result.expression, confidence=round(float(result.confidence), 4), top={name: round(float(prob), 4) for name, prob in neural.top})
+                _petmind_shadow_last_log = now
+                _petmind_shadow_last_expression = result.expression
 
         # Expression hysteresis. Strong special reactions can switch immediately;
         # softer personality changes get a short hold so the e-paper and LEDs do
@@ -4141,7 +4374,7 @@ def update_world():
     elif primary and primary.is_beacon and primary.rssi >= -55:
         mood = "foxfound"
         reason = "fox beacon"
-    elif neural.available and neural.confidence >= NEURAL_MIN_CONFIDENCE:
+    elif petmind_mode() == "LIVE" and neural.available and neural.confidence >= NEURAL_MIN_CONFIDENCE:
         mood = neural.held_expression
         reason = f"neural {neural.confidence:.0%}"
     else:
@@ -4718,12 +4951,20 @@ def write_status_snapshot():
             "peak": round(audio.peak_level, 3),
             "music": audio.music,
             "music_confidence": round(audio.music_confidence, 3),
+            "music_raw_confidence": round(audio.music_raw_confidence, 3),
+            "background_noise_confidence": round(audio.background_noise_confidence, 3),
+            "spectral_stability": round(audio.spectral_stability, 3),
+            "level_variation_db": round(audio.level_variation_db, 3),
+            "class": audio.audio_class,
             "speech_confidence": round(audio.speech_confidence, 3),
             "rhythmicity": round(audio.rhythmicity, 3),
             "spectral_flatness": round(audio.spectral_flatness, 3),
             "spectral_flux": round(audio.spectral_flux, 4),
             "sudden": audio.sudden,
             "error": audio.last_error or None,
+            "song_matcher_mode": AUDIO_MATCHER_MODE,
+            "song_matcher_active": audio_matcher_active(),
+            "song_matcher": dict(_song_diagnostics),
         },
         "motion": {
             "moving": esp.moving,
@@ -4905,6 +5146,204 @@ async def console_task():
             )
 
 
+
+# COLLARPET_RGB_COLLAR_TASK_V1
+# COLLARPET_RGB_UI_V5_TYPE0_MENU
+
+if not RGB_COLLAR_ADDRESS:
+    # Kept out of the source: with this address anyone nearby could track the wearer.
+    try:
+        RGB_COLLAR_ADDRESS = (STATE_DIR / "rgb_collar_address").read_text(encoding="ascii").strip()
+    except Exception:
+        LOGGER.warning("[RGBCOLLAR] no address in %s", STATE_DIR / "rgb_collar_address")
+RGB_MANUAL_STATE_FILE=Path("/home/jenna/collarpet/state/rgb_manual_state.json")
+RGB_SETTINGS_FILE=Path("/home/jenna/collarpet/state/rgb_collar_settings.json")
+
+_RGB_MOOD_PALETTES = {
+    "SLEEP":((8,15,80),(0,0,5)), "SLEEPY":((8,15,80),(0,0,5)),
+    "CURIOUS":((0,145,220),(0,8,18)), "LISTENING":((0,145,220),(0,8,18)),
+    "SEARCHING":((0,145,220),(0,8,18)), "HAPPY":((0,255,145),(0,10,5)),
+    "SOCIAL":((0,255,145),(0,10,5)), "CONTENT":((0,255,145),(0,10,5)),
+    "ANNOYED":((220,20,90),(15,0,3)), "SUSPICIOUS":((220,20,90),(15,0,3)),
+    "STARTLED":((220,240,255),(0,8,20)), "OVERWHELMED":((170,20,255),(5,0,18)),
+    "CONFUSED":((255,95,0),(12,4,0)), "SMUG":((180,50,255),(8,0,14)),
+    "TRACKING":((255,70,0),(12,2,0)), "FOXFOUND":((255,70,0),(12,2,0)),
+}
+_RGB_SETTINGS_DEFAULTS = {
+    "enabled":True,"status_anim":True,"songs":True,"song_notes":True,"song_wave":True,"mood_colors":True,
+    "brightness":int(RGB_COLLAR_BRIGHTNESS),
+    "status_fg":"#0088FF","status_bg":"#000804","status_fg_range":10,"status_fg_cycle":2,
+    "status_bg_range":3,"status_bg_cycle":4,"status_frame_ms":200,
+    "song_fg":"#0088FF","song_bg":"#000804","song_note":"#005A70",
+    "song_fg_range":10,"song_fg_cycle":2,"song_bg_range":3,"song_bg_cycle":4,
+    "song_frame_ms":160,"song_scroll_step":2,"song_edge_hold":4,
+    "song_note_step":1,"song_note_brightness":28,"song_wave_amp":1,"song_wave_cycle":3,
+}
+def _rgb_norm_hex(value,default="#000000"):
+    s=str(value or "").strip().upper()
+    if s.startswith("#"):s=s[1:]
+    if len(s)!=6:return default
+    try:int(s,16)
+    except ValueError:return default
+    return "#"+s
+def _rgb_hex_tuple(value,default=(0,0,0)):
+    s=_rgb_norm_hex(value,None)
+    if not s:return tuple(default)
+    return tuple(int(s[i:i+2],16) for i in (1,3,5))
+def _rgb_load_settings():
+    data=dict(_RGB_SETTINGS_DEFAULTS)
+    try:
+        raw=json.loads(RGB_SETTINGS_FILE.read_text())
+        if isinstance(raw,dict):data.update(raw)
+    except Exception:pass
+    for key in ("status_fg","status_bg","song_fg","song_bg","song_note"):
+        data[key]=_rgb_norm_hex(data.get(key),_RGB_SETTINGS_DEFAULTS[key])
+    for key in ("enabled","status_anim","songs","song_notes","song_wave","mood_colors"):
+        data[key]=bool(data.get(key,_RGB_SETTINGS_DEFAULTS[key]))
+    bounds={
+        "brightness":(1,100),"status_fg_range":(0,30),"status_fg_cycle":(1,30),
+        "status_bg_range":(0,30),"status_bg_cycle":(1,30),"status_frame_ms":(40,1000),
+        "song_fg_range":(0,30),"song_fg_cycle":(1,30),"song_bg_range":(0,30),"song_bg_cycle":(1,30),
+        "song_frame_ms":(40,1000),"song_scroll_step":(1,8),"song_edge_hold":(0,20),
+        "song_note_step":(1,4),"song_note_brightness":(0,70),"song_wave_amp":(0,2),"song_wave_cycle":(1,30),
+    }
+    for key,(lo,hi) in bounds.items():
+        try:v=int(data.get(key,_RGB_SETTINGS_DEFAULTS[key]))
+        except Exception:v=int(_RGB_SETTINGS_DEFAULTS[key])
+        data[key]=max(lo,min(hi,v))
+    return data
+RGB_SETTINGS=_rgb_load_settings()
+RGB_SETTINGS_REV=0
+def _rgb_save_settings():
+    RGB_SETTINGS_FILE.parent.mkdir(parents=True,exist_ok=True)
+    tmp=RGB_SETTINGS_FILE.with_suffix(".tmp");tmp.write_text(json.dumps(RGB_SETTINGS,indent=2,sort_keys=True));tmp.replace(RGB_SETTINGS_FILE)
+def rgb_menu_snapshot():return dict(RGB_SETTINGS)
+def _rgb_set_manual(payload):
+    RGB_MANUAL_STATE_FILE.parent.mkdir(parents=True,exist_ok=True)
+    tmp=RGB_MANUAL_STATE_FILE.with_suffix(".tmp");tmp.write_text(json.dumps(payload,indent=2,sort_keys=True));tmp.replace(RGB_MANUAL_STATE_FILE)
+def rgb_menu_command(parts):
+    global RGB_SETTINGS_REV
+    if not parts:return
+    key=str(parts[0]).upper();value="|".join(parts[1:]).strip() if len(parts)>1 else ""
+    bool_map={"ENABLED":"enabled","STATUS_ANIM":"status_anim","SONGS":"songs","SONG_NOTES":"song_notes","SONG_WAVE":"song_wave","MOOD_COLORS":"mood_colors"}
+    int_map={
+        "BRIGHTNESS":("brightness",1,100),"STATUS_FG_RANGE":("status_fg_range",0,30),"STATUS_FG_CYCLE":("status_fg_cycle",1,30),
+        "STATUS_BG_RANGE":("status_bg_range",0,30),"STATUS_BG_CYCLE":("status_bg_cycle",1,30),"STATUS_FRAME_MS":("status_frame_ms",40,1000),
+        "SONG_FG_RANGE":("song_fg_range",0,30),"SONG_FG_CYCLE":("song_fg_cycle",1,30),"SONG_BG_RANGE":("song_bg_range",0,30),
+        "SONG_BG_CYCLE":("song_bg_cycle",1,30),"SONG_FRAME_MS":("song_frame_ms",40,1000),"SONG_SCROLL_STEP":("song_scroll_step",1,8),
+        "SONG_EDGE_HOLD":("song_edge_hold",0,20),"SONG_NOTE_STEP":("song_note_step",1,4),"SONG_NOTE_BRIGHTNESS":("song_note_brightness",0,70),
+        "SONG_WAVE_AMP":("song_wave_amp",0,2),"SONG_WAVE_CYCLE":("song_wave_cycle",1,30),
+    }
+    color_map={"STATUS_FG":"status_fg","STATUS_BG":"status_bg","SONG_FG":"song_fg","SONG_BG":"song_bg","SONG_NOTE":"song_note"}
+    changed=False
+    if key in bool_map:
+        RGB_SETTINGS[bool_map[key]]=value.upper() in ("1","ON","TRUE","YES");changed=True
+    elif key in int_map:
+        name,lo,hi=int_map[key];RGB_SETTINGS[name]=max(lo,min(hi,int(value)));changed=True
+    elif key in color_map:
+        normalized=_rgb_norm_hex(value,None)
+        if normalized is None:raise ValueError("Expected color like #0088FF")
+        RGB_SETTINGS[color_map[key]]=normalized;changed=True
+    elif key=="TEST_MOOD":
+        mood=value.upper()
+        if mood not in set(_RGB_MOOD_PALETTES)|{"IDLE"}:raise ValueError("Unknown mood")
+        _rgb_set_manual({"mode":"mood","mood":mood});changed=True
+    elif key=="TEST_TEXT":
+        _rgb_set_manual({"mode":"text","text":(value or "JENNA").upper()[:8]});changed=True
+    elif key=="TEST_SONG":
+        _rgb_set_manual({"mode":"song","text":value or "MIDNIGHT AT THE LAB"});changed=True
+    elif key=="TEST_CLEAR":
+        try:RGB_MANUAL_STATE_FILE.unlink()
+        except FileNotFoundError:pass
+        changed=True
+    else:raise ValueError("Unknown RGB collar command: "+key)
+    if changed:
+        if key in bool_map or key in int_map or key in color_map:_rgb_save_settings()
+        RGB_SETTINGS_REV+=1
+        LOGGER.info("[RGBCOLLAR] menu %s=%r revision=%d",key,value,RGB_SETTINGS_REV)
+def _rgb_manual_state():
+    try:
+        if not RGB_MANUAL_STATE_FILE.is_file():return None
+        data=json.loads(RGB_MANUAL_STATE_FILE.read_text());return data if isinstance(data,dict) else None
+    except Exception as exc:
+        LOGGER.warning("[RGBCOLLAR] manual state read failed: %r",exc);return None
+def _rgb_status_colors(mood):
+    mood=str(mood or "IDLE").upper()
+    if mood!="IDLE" and RGB_SETTINGS["mood_colors"] and mood in _RGB_MOOD_PALETTES:return _RGB_MOOD_PALETTES[mood]
+    return (_rgb_hex_tuple(RGB_SETTINGS["status_fg"],(0,136,255)),_rgb_hex_tuple(RGB_SETTINGS["status_bg"],(0,8,4)))
+def _rgb_collar_state():
+    manual=_rgb_manual_state()
+    if manual:
+        mode=str(manual.get("mode","text")).lower()
+        if mode=="song":return ("song",str(manual.get("text","MIDNIGHT AT THE LAB")),RGB_SETTINGS_REV)
+        if mode=="mood":
+            mood=str(manual.get("mood","IDLE")).upper();return ("mood:"+mood,"JENNA" if mood=="IDLE" else mood[:8],RGB_SETTINGS_REV)
+        return ("manual:text",str(manual.get("text","JENNA")).upper()[:8],RGB_SETTINGS_REV)
+    now=time.monotonic()
+    try:batt=current_pi_battery_percent()
+    except Exception:batt=None
+    if STEALTH:return ("special:stealth","STEALTH",RGB_SETTINGS_REV)
+    if batt is not None and batt<=10:return ("special:battery",f"BAT{int(round(batt)):02d}%",RGB_SETTINGS_REV)
+    if RGB_SETTINGS["songs"] and audio.song_title and audio.song_last_seen and now-audio.song_last_seen<=8.0:
+        return ("song",str(audio.song_title).upper().strip() or "MUSIC",RGB_SETTINGS_REV)
+    mood=str(world.mood or "IDLE").upper();return ("mood:"+mood,"JENNA" if mood=="IDLE" else mood[:8],RGB_SETTINGS_REV)
+async def rgb_collar_task():
+    panel=None;last_state=None;last_warn=0.0
+    while not stop_event.is_set():
+        try:
+            if not RGB_COLLAR_ADDRESS or not RGB_SETTINGS["enabled"]:
+                if panel is not None:
+                    try:await panel.disconnect()
+                    except Exception:pass
+                    panel=None;LOGGER.info("[RGBCOLLAR] software disabled; disconnected")
+                last_state=None;await asyncio.sleep(0.5);continue
+            if panel is None or not panel.connected:
+                if panel is not None:
+                    try:await panel.disconnect()
+                    except Exception:pass
+                panel=IledColorPanel(RGB_COLLAR_ADDRESS,width=48,height=12,color_type=3,rotation=RGB_COLLAR_ROTATE,
+                    brightness=RGB_SETTINGS["brightness"],logger=lambda m:LOGGER.info("[RGBCOLLAR] %s",m))
+                await panel.connect();LOGGER.info("[RGBCOLLAR] connected %s",RGB_COLLAR_ADDRESS);last_state=None
+            state=_rgb_collar_state()
+            if state!=last_state:
+                kind,value,_rev=state;await panel.set_brightness(RGB_SETTINGS["brightness"])
+                if kind=="song":
+                    await panel.show_song_marquee(value,colors=(_rgb_hex_tuple(RGB_SETTINGS["song_fg"],(0,136,255)),)*2,
+                        bg=_rgb_hex_tuple(RGB_SETTINGS["song_bg"],(0,8,4)),brightness=RGB_SETTINGS["brightness"],
+                        notes=RGB_SETTINGS["song_notes"],wave=RGB_SETTINGS["song_wave"],
+                        note_color=_rgb_hex_tuple(RGB_SETTINGS["song_note"],(0,90,112)),
+                        fg_range=RGB_SETTINGS["song_fg_range"],fg_cycle=RGB_SETTINGS["song_fg_cycle"],
+                        bg_range=RGB_SETTINGS["song_bg_range"],bg_cycle=RGB_SETTINGS["song_bg_cycle"],
+                        frame_ms=RGB_SETTINGS["song_frame_ms"],scroll_step=RGB_SETTINGS["song_scroll_step"],
+                        edge_hold=RGB_SETTINGS["song_edge_hold"],note_step=RGB_SETTINGS["song_note_step"],
+                        note_brightness=RGB_SETTINGS["song_note_brightness"],wave_amp=RGB_SETTINGS["song_wave_amp"],
+                        wave_cycle=RGB_SETTINGS["song_wave_cycle"])
+                    LOGGER.info("[RGBCOLLAR] TYPE0 song %r notes=%s wave=%s",value,RGB_SETTINGS["song_notes"],RGB_SETTINGS["song_wave"])
+                else:
+                    if kind=="special:stealth":fg,bg=((18,18,28),(0,0,0))
+                    elif kind=="special:battery":fg,bg=((255,30,20),(12,0,0))
+                    elif kind.startswith("mood:"):fg,bg=_rgb_status_colors(kind.split(":",1)[1])
+                    else:fg,bg=_rgb_status_colors("IDLE")
+                    await panel.show_status_alive(value,colors=(fg,fg),bg=bg,brightness=RGB_SETTINGS["brightness"],
+                        animate=RGB_SETTINGS["status_anim"],fg_range=RGB_SETTINGS["status_fg_range"],fg_cycle=RGB_SETTINGS["status_fg_cycle"],
+                        bg_range=RGB_SETTINGS["status_bg_range"],bg_cycle=RGB_SETTINGS["status_bg_cycle"],frame_ms=RGB_SETTINGS["status_frame_ms"])
+                    LOGGER.info("[RGBCOLLAR] TYPE0 status %r kind=%s",value,kind)
+                last_state=state
+            await asyncio.sleep(RGB_COLLAR_REFRESH_SECONDS)
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            now=time.monotonic()
+            if now-last_warn>=15.0:LOGGER.warning("[RGBCOLLAR] unavailable: %s: %r",type(exc).__name__,exc);last_warn=now
+            if panel is not None:
+                try:await panel.disconnect()
+                except Exception:pass
+            panel=None;last_state=None;delay=30.0 if "cooldown" in str(exc).lower() else 15.0
+            try:await asyncio.wait_for(stop_event.wait(),timeout=delay)
+            except asyncio.TimeoutError:pass
+    if panel is not None:
+        try:await panel.disconnect()
+        except Exception:pass
+
 # ---------------------------------------------------------------------------
 # Main / shutdown
 # ---------------------------------------------------------------------------
@@ -4974,6 +5413,26 @@ async def supervised(name, task):
             await asyncio.sleep(2.0)
 
 
+# COLLARPET_PETMIND_TRAINING_RECORDER_V1
+petmind_training_recorder = None
+
+async def petmind_training_task():
+    global petmind_training_recorder
+    import runpy
+    recorder = Path("/usr/local/lib/collarpet-training/petmind_recorder.py")
+    if not recorder.exists():
+        print("[TRAIN] recorder not installed")
+        return
+    module = runpy.run_path(str(recorder))
+    petmind_training_recorder = module["Recorder"]()
+    try:
+        await petmind_training_recorder.run(globals())
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        LOGGER.exception("PetMind training recorder stopped unexpectedly")
+
+
 async def main():
     if EPAPER_AVAILABLE:
         print("[EPD] driver available")
@@ -5009,9 +5468,10 @@ async def main():
     )
     print(f"ESP UART: {ESP_PORT} @ {ESP_BAUD}")
     print(f"Display priority: {DISPLAY_PRIORITY}")
+    print(f"Audio: VU={VU_MODE}/{VU_SENS} song-matcher={AUDIO_MATCHER_MODE}")
     print(
         f"Neural PetMind: {'READY' if neural.available else 'OFF'} "
-        f"model={NEURAL_MODEL_FILE.name}"
+        f"model={NEURAL_MODEL_FILE.name} mode={petmind_mode()}"
     )
 
     loop = asyncio.get_running_loop()
@@ -5053,6 +5513,8 @@ async def main():
         asyncio.create_task(supervised("audio", audio_task), name="audio"),
         asyncio.create_task(supervised("song-match", song_match_task), name="song-match"),
         asyncio.create_task(supervised("remote-mirror", remote_mirror_task), name="remote-mirror"),
+        asyncio.create_task(supervised("rgb-collar", rgb_collar_task), name="rgb-collar"),
+        asyncio.create_task(supervised("petmind-training", petmind_training_task), name="petmind-training"),
         asyncio.create_task(supervised("lora-state", lora_state_task), name="lora-state"),
         asyncio.create_task(supervised("pt35-menu", pt35_menu_task), name="pt35-menu"),
         asyncio.create_task(supervised("tail-gear", gear_manager.run), name="tail-gear"),
