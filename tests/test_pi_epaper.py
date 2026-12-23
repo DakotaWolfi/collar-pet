@@ -108,7 +108,8 @@ class Epaper(unittest.TestCase):
 
     def setUp(self):
         panel.__init__()
-        self.cp.EPD, self.cp.EPAPER_AVAILABLE, self.cp._epd_shown = self.EPD, True, None
+        self.cp.EPD, self.cp.EPAPER_AVAILABLE = self.EPD, True
+        self.cp.epaper.__init__(lambda: self.EPD())
 
     def screens(self):
         cp = self.cp
@@ -126,7 +127,7 @@ class Epaper(unittest.TestCase):
         self.setUp()
         new_wrong = 0
         for i, image in enumerate(self.screens()):
-            self.assertTrue(self.cp._epaper_show(image, full=i == 0))
+            self.assertEqual(self.cp.epaper_show(image), "quick" if i else "full")
             new_wrong = max(new_wrong, wrong_pixels(epd.getbuffer(image)))
         print(f"wrong pixels left on the simulated panel: {old_wrong} -> {new_wrong}")
         self.assertGreater(old_wrong, 300)
@@ -134,20 +135,50 @@ class Epaper(unittest.TestCase):
 
     def test_same_picture_is_not_sent_again(self):
         image = next(self.screens())
-        self.assertTrue(self.cp._epaper_show(image, full=False))     # unknown glass: cleaned
+        self.assertEqual(self.cp.epaper_show(image), "full")          # unknown glass: cleaned
         self.assertEqual(wrong_pixels(ManufacturerEPD().getbuffer(image)), 0)
-        self.assertFalse(self.cp._epaper_show(image, full=False))
-        self.assertTrue(self.cp._epaper_show(image, full=True))
+        self.assertEqual(self.cp.epaper_show(image), "")
+        self.assertEqual(self.cp.epaper_show(image, clean=True), "full")
 
     def test_after_an_error_the_panel_is_cleaned(self):
         first, second = list(self.screens())[:2]
-        self.cp._epaper_show(first, full=True)
+        self.cp.epaper_show(first)
         panel.fail = True
         with self.assertRaises(TimeoutError):
-            self.cp._epaper_show(second, full=False)
+            self.cp.epaper_show(second)
         panel.fail, panel.glass = False, bytes(BYTES)
-        self.cp._epaper_show(second, full=False)
+        self.assertEqual(self.cp.epaper_show(second), "full")
         self.assertEqual(wrong_pixels(ManufacturerEPD().getbuffer(second)), 0)
+
+    def test_changed_pixels_get_exactly_one_second_push(self):
+        a, b, c = list(self.screens())[:3]
+        number = lambda image: int.from_bytes(ManufacturerEPD().getbuffer(image), "big")
+        driven = lambda: (int.from_bytes(panel.memory[0x24], "big") ^ int.from_bytes(panel.memory[0x26], "big"))
+        self.cp.epaper_show(a)
+        self.cp.epaper_show(b)
+        self.assertEqual(driven(), number(a) ^ number(b))
+        self.cp.epaper_show(c)
+        self.assertEqual(driven(), (number(a) ^ number(b)) | (number(b) ^ number(c)))
+        d = c.copy()
+        d.putpixel((200, 60), 0 if c.getpixel((200, 60)) else 255)
+        self.cp.epaper_show(d)                                        # a and b are settled now
+        self.assertEqual(driven(), (number(b) ^ number(c)) | (number(c) ^ number(d)))
+        self.assertEqual(wrong_pixels(ManufacturerEPD().getbuffer(d)), 0)
+
+    def test_cleaning_depends_on_changed_pixels(self):
+        import epaper_panel
+        p = epaper_panel.EpaperPanel(lambda: self.EPD())
+        a, b = list(self.screens())[:2]
+        p.show(a, 0)
+        self.assertFalse(p.needs_cleaning(99999))                     # nothing changed: never
+        now = 0
+        while not p.needs_cleaning(now):
+            now += 20
+            p.show(b if p.quick_count % 2 == 0 else a, now)
+        print(f"a new face every 20 s: cleaned after {now / 60:.0f} minutes, {p.quick_count} quick refreshes")
+        self.assertGreaterEqual(now, epaper_panel.CLEAN_MIN_SECONDS)
+        self.assertEqual(p.show(a, now, clean=True), "full")
+        self.assertEqual((p.changed_pixels, p.fresh), (0, 0))
 
     def test_older_runtime_can_use_the_new_driver(self):
         epd = self.EPD()
@@ -156,19 +187,13 @@ class Epaper(unittest.TestCase):
         self.assertEqual(panel.memory[0x24], bytes(BYTES))
 
     def test_plan(self):
-        cp, plan = self.cp, self.cp.EpaperPlan()
-        self.assertEqual(plan.next(0, "a", 1), "full")
-        plan.done(0, "full", "a", 1)
-        self.assertIsNone(plan.next(1, "a", 1))
-        self.assertIsNone(plan.next(1, "b", 1))                      # too soon
-        self.assertEqual(plan.next(2, "b", 1), "partial")
-        self.assertIsNone(plan.next(14, "a", 2))                     # details are collected
-        self.assertEqual(plan.next(15, "a", 2), "partial")
-        self.assertEqual(plan.next(1, "a", 1, forced=True), "full")
-        for i in range(cp.CLEAN_AFTER_PARTIALS):
-            plan.done(200 + i * 30, "partial", "a", i)
-        self.assertEqual(plan.next(500, "a", 99), "partial")
-        self.assertEqual(plan.next(500, "b", 99), "full")            # cleaned with a new face
+        plan = self.cp.EpaperPlan()
+        self.assertTrue(plan.due(0, ("u", "f", 1)))
+        plan.done(0, ("u", "f", 1))
+        self.assertFalse(plan.due(99, ("u", "f", 1)))
+        for wait, changed in ((2, ("U", "f", 1)), (10, ("u", "F", 1)), (15, ("u", "f", 2))):
+            self.assertFalse(plan.due(wait - 1, changed))
+            self.assertTrue(plan.due(wait, changed))
 
     def test_hidden_values_do_not_refresh(self):
         cp = self.cp
@@ -179,7 +204,7 @@ class Epaper(unittest.TestCase):
         middle = cp.display_signatures()
         cp.world.reason = "neural 84%"
         self.assertEqual(middle, cp.display_signatures())
-        self.assertEqual(before[0], middle[0])
+        self.assertEqual(before[:2], middle[:2])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,69 @@
+"""Owner of the collar's e-paper. Every picture goes through EpaperPanel.show().
+
+It remembers what each pixel shows, so it can decide what the panel needs:
+  - identical picture: nothing is sent
+  - quick refresh: only changed pixels are driven, without flashing
+  - second push: pixels that changed in the last quick refresh are driven once more
+    together with the next one. One push is often a little weak; that is the shadow.
+  - cleaning: a full, flashing refresh, only after enough pixels were changed
+
+The controller drives a pixel when its "previous" and "new" memories differ. For the
+second push the driver therefore reports the opposite as the previous value.
+"""
+import math
+import threading
+
+CLEAN_PIXELS = 60_000           # changed pixels until cleaning is worth it (a new face: about 2000)
+CLEAN_MIN_SECONDS = 15 * 60     # not more often than this ...
+CLEAN_MAX_SECONDS = 60 * 60     # ... but once per hour if anything was changed
+
+
+class EpaperPanel:
+    def __init__(self, driver_factory, after_init=None):
+        self.driver_factory = driver_factory
+        self.after_init = after_init or (lambda: None)
+        self.lock = threading.Lock()
+        self.shown = None           # all pixels as one number; None: unknown
+        self.length = 0
+        self.fresh = 0              # pixels that were driven only once so far
+        self.changed_pixels = 0     # since the last cleaning
+        self.quick_count = 0
+        self.last_clean = -math.inf
+
+    def needs_cleaning(self, now):
+        age = now - self.last_clean
+        return bool(self.changed_pixels) and (
+            age >= CLEAN_MAX_SECONDS or (self.changed_pixels >= CLEAN_PIXELS and age >= CLEAN_MIN_SECONDS))
+
+    def show(self, image, now, clean=False):
+        """Returns "full", "quick", or "" when the panel already shows this picture."""
+        with self.lock:
+            driver = self.driver_factory()
+            data = bytes(driver.getbuffer(image))
+            new = int.from_bytes(data, "big")
+            old, fresh = self.shown, self.fresh
+            full = clean or old is None or len(data) != self.length
+            if not full and new == old:
+                return ""
+            self.shown = None       # stays unknown if anything below fails
+            try:
+                driver.init()
+                self.after_init()
+                if full:
+                    driver.displayPartBaseImage(data)
+                    self.fresh = self.changed_pixels = self.quick_count = 0
+                    self.last_clean = now
+                else:
+                    changed = new ^ old
+                    again = fresh & ~changed
+                    driver.displayPartial(data, (old ^ again).to_bytes(len(data), "big"))
+                    self.fresh = changed
+                    self.changed_pixels += bin(changed).count("1")
+                    self.quick_count += 1
+                self.shown, self.length = new, len(data)
+            finally:
+                try:
+                    driver.sleep()
+                finally:
+                    self.after_init()
+            return "full" if full else "quick"

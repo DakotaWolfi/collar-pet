@@ -70,6 +70,7 @@ else:
 import serial
 import lora_link
 import music_feel
+import epaper_panel
 import pet_life
 import wolf_face
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -95,7 +96,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.10.2-alive"
+VERSION = "9.11.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -255,11 +256,11 @@ LUMA_MIN_CONFIDENCE = float(os.environ.get("COLLARPET_LUMA_MIN_CONFIDENCE", "0.5
 # E-paper responsiveness.
 # Mood/status changes use fast partial refreshes; a slower full refresh is only
 # used periodically to clean accumulated ghosting.
-FULL_REFRESH_MIN_INTERVAL = 120.0
-PARTIAL_REFRESH_INTERVAL = 2.0      # mood, thought, song, stealth, lost link
+# When it is cleaned with a full refresh is decided by epaper_panel.py.
+PARTIAL_REFRESH_INTERVAL = 2.0      # petting, greetings, song, stealth, lost link
+FACE_REFRESH_INTERVAL = 10.0        # mood and thought
 DETAIL_REFRESH_INTERVAL = 15.0      # clock, battery, names
-CLEAN_AFTER_PARTIALS = 6            # clean the panel together with the next new face ...
-MAX_PARTIAL_REFRESHES = 12          # ... or with any change after this many
+MOOD_HOLD_SECONDS = 8.0             # a mood lasts at least this long, except for real events
 DISPLAY_LOOP_INTERVAL = 0.20
 EPAPER_ENABLED = os.environ.get("COLLARPET_EPAPER", "auto").strip().lower()
 if EPAPER_ENABLED == "auto":
@@ -478,6 +479,7 @@ class WorldState:
     reason: str = "booting"
     thought: str = ""
     mood_changes: int = 0
+    mood_since: float = -math.inf
 
 
 @dataclass
@@ -1197,6 +1199,7 @@ class AudioState:
     spectral_flux: float = 0.0
     music: bool = False
     sudden: bool = False
+    mic_silent: bool = False        # only zeros arrive: broken wire, not a quiet room
     song_uuid: str = ""
     song_artist: str = ""
     song_title: str = ""
@@ -3851,6 +3854,40 @@ def _audio_periodicity(values):
     return max(0.0, min(1.0, best))
 
 
+class MicCheck:
+    """A real microphone always has some noise. Pure zeros mean that it is not connected.
+    A loose contact comes and goes, so this looks at the last half minute."""
+    SECONDS = 15.0
+
+    def __init__(self):
+        self.zeros = 0.0
+        self.last = None
+        self.last_zero = -math.inf
+
+    def update(self, zero, now):
+        dt = 0.0 if self.last is None else max(0.0, min(1.0, now - self.last))
+        self.last = now
+        self.zeros += ((1.0 if zero else 0.0) - self.zeros) * min(1.0, dt / self.SECONDS)
+        if zero:
+            self.last_zero = now
+        silent = self.zeros > (0.3 if audio.mic_silent else 0.7)
+        if silent != audio.mic_silent:
+            audio.mic_silent = silent
+            if silent:
+                LOGGER.warning("microphone sends only zeros: loose contact or broken wire? Luma cannot hear")
+                print("[AUDIO] MICROPHONE SILENT: only zeros arrive, check its wires")
+            else:
+                LOGGER.info("microphone works again")
+                print("[AUDIO] microphone works again")
+
+    def crackles(self, now):
+        """Sound that returns from nothing is the contact, not a bang."""
+        return now - self.last_zero < 3.0
+
+
+mic_check = MicCheck()
+
+
 def _process_audio_chunk(raw):
     """Update audio features from one S32_LE ALSA chunk."""
     global _audio_prev_spectrum, _audio_last_class
@@ -3876,6 +3913,7 @@ def _process_audio_chunk(raw):
         return
 
     samples = samples - float(np.mean(samples))
+    mic_check.update(not samples.any(), time.monotonic())
 
     if luma_voice is not None:
         try:
@@ -4207,6 +4245,8 @@ async def audio_task():
                 elif audio.level > 0.22:
                     mind.arousal = min(1.0, mind.arousal + 0.0015)
 
+                if audio.sudden and mic_check.crackles(now):
+                    audio.sudden = False
                 if audio.sudden:
                     mind.arousal = min(1.0, mind.arousal + 0.035)
                     mind.last_stimulus = now
@@ -4440,7 +4480,9 @@ def update_world():
         # Being petted or meeting somebody: a few seconds, also over the network.
         mood = event_mood
         reason = event_reason
-    elif petmind_mode() == "LIVE" and neural.available and neural.confidence >= NEURAL_MIN_CONFIDENCE:
+    elif petmind_mode() == "LIVE" and neural.available:
+        # held_expression only follows confident answers. Falling back to the simple
+        # rules whenever the network hesitated made the mood jump back and forth.
         mood = neural.held_expression
         reason = f"neural {neural.confidence:.0%}"
         # On the collar the network says idle or sleepy nine times out of ten.
@@ -4470,8 +4512,12 @@ def update_world():
             if drift:
                 mood, reason = drift, drift_reason
 
+    real_event = STEALTH or event_mood or mood in ("foxfound", "startled")
+    if mood != world.mood and not real_event and now - world.mood_since < MOOD_HOLD_SECONDS:
+        mood, reason = world.mood, world.reason
     if mood != world.mood:
         world.mood_changes += 1
+        world.mood_since = now
     world.mood = mood
     world.activity = activity
     world.environment = environment
@@ -4633,6 +4679,8 @@ def build_screen():
     draw.text((42, 3), "M" if remote.connected else "L" if lora.remotes_online() else "-", font=FONT, fill=0)
     tail_battery=gear_battery_value(gear_manager);ears_battery=gear_battery_value(ear_manager)
     draw.text((64, 3), "T:"+(str(tail_battery)+"%" if tail_battery is not None else "--"), font=FONT, fill=0)
+    if audio.mic_silent:
+        draw.text((102, 3), "MIC!", font=FONT, fill=0)
     draw.text((128, 3), "E:"+(str(ears_battery)+"%" if ears_battery is not None else "--"), font=FONT, fill=0)
     batt = current_pi_battery_percent()
     draw.text((194, 3), pi_battery_label(), font=FONT, fill=0)
@@ -4783,13 +4831,6 @@ def restore_i2s_clk():
         return False
 
 
-def _epd_finish(epd):
-    try:
-        epd.sleep()
-    finally:
-        restore_i2s_clk()
-
-
 # PT35_FRAMEBUFFER_V1
 _pt35_export_warning_at = 0.0
 
@@ -4823,77 +4864,45 @@ def _export_epaper_frame(image):
 
 
 
-# What the panel shows now, as sent. None: unknown, so only a full refresh is safe.
-_epd_shown = None
+# The only way to the e-paper. The lambda keeps EPD replaceable in tests.
+epaper = epaper_panel.EpaperPanel(lambda: EPD(), restore_i2s_clk)
 
 
-def _epaper_show(image, full):
-    """Returns True when the panel was really refreshed."""
-    global _epd_shown
-    epd = EPD()
-    buf = bytes(epd.getbuffer(image))
-    previous = _epd_shown
-    if not full and buf == previous:
-        return False
-    _epd_shown = None                   # stays unknown if anything below fails
-    try:
-        epd.init()
-        restore_i2s_clk()
-        if full or previous is None:
-            epd.displayPartBaseImage(buf)
-        else:
-            epd.displayPartial(buf, previous)
-        _epd_shown = buf
+def epaper_show(image, clean=False):
+    if not EPAPER_AVAILABLE:
+        return ""
+    kind = epaper.show(image, time.monotonic(), clean)
+    if kind:
         _export_epaper_frame(image)
-    finally:
-        _epd_finish(epd)
-    return True
+        LOGGER.info("[EPD] %s refresh (%d quick, %d pixels since cleaning)",
+                    kind, epaper.quick_count, epaper.changed_pixels)
+    return kind
 
 
 def epaper_power_screen(action):
     if not EPAPER_AVAILABLE:
         LOGGER.info("e-paper power screen skipped: display unavailable")
         return
-    _epaper_show(build_power_screen(action), full=True)
-
-
-def epaper_full_refresh():
-    return bool(EPAPER_AVAILABLE) and _epaper_show(build_screen(), full=True)
-
-
-def epaper_partial_refresh():
-    return bool(EPAPER_AVAILABLE) and _epaper_show(build_screen(), full=False)
+    epaper_show(build_power_screen(action), clean=True)
 
 
 class EpaperPlan:
-    """Decides when the e-paper is refreshed, and when it is cleaned."""
+    """Decides when the e-paper is refreshed: important things soon, the rest collected."""
+    WAIT = (PARTIAL_REFRESH_INTERVAL, FACE_REFRESH_INTERVAL, DETAIL_REFRESH_INTERVAL)
 
     def __init__(self):
-        self.urgent = self.detail = None
-        self.last_full = self.last_refresh = -math.inf
-        self.partials = 0
-        self.started = False
+        self.seen = (None, None, None)
+        self.last_refresh = -math.inf
 
-    def next(self, now, urgent, detail, forced=False):
-        if forced or not self.started:
-            return "full"
+    def due(self, now, signatures):
         since = now - self.last_refresh
-        new_face = urgent != self.urgent
-        if not ((new_face and since >= PARTIAL_REFRESH_INTERVAL)
-                or (detail != self.detail and since >= DETAIL_REFRESH_INTERVAL)):
-            return None
-        worn = self.partials >= (CLEAN_AFTER_PARTIALS if new_face else MAX_PARTIAL_REFRESHES)
-        return "full" if worn and now - self.last_full >= FULL_REFRESH_MIN_INTERVAL else "partial"
+        return any(new != old and since >= wait
+                   for new, old, wait in zip(signatures, self.seen, self.WAIT))
 
-    def done(self, now, kind, urgent, detail, refreshed=True):
-        self.urgent, self.detail, self.started = urgent, detail, True
-        if not refreshed:               # the picture had not changed
-            return
-        self.last_refresh = now
-        if kind == "full":
-            self.last_full, self.partials = now, 0
-        else:
-            self.partials += 1
+    def done(self, now, signatures, refreshed=True):
+        self.seen = signatures
+        if refreshed:
+            self.last_refresh = now
 
 
 def display_signatures():
@@ -4913,14 +4922,15 @@ def display_signatures():
     # Worth a refresh at once.
     announcing = bool(_song_announce_title and time.monotonic() < _song_announce_until)
     urgent_sig = (
-        world.mood,
-        world.thought,
+        mind.life.reacting(time.monotonic())[1] if LIFE_ENABLED else None,
         STEALTH,
         bool(esp.connected and esp.handshake),
         announcing,
         _song_announce_artist if announcing else "",
         _song_announce_title if announcing else "",
     )
+
+    face_sig = (world.mood, world.thought)
 
     # Can wait and is collected. Only what build_screen() really draws belongs here.
     # The activity is left out: it flips all the time while the collar is worn, and
@@ -4932,6 +4942,7 @@ def display_signatures():
         remote.connected,
         bool(lora.remotes_online()),
         pi_battery_label(),
+        audio.mic_silent,
         gear_battery_value(gear_manager),gear_battery_value(ear_manager),
         bool(GEAR_MAIN_ENABLED and TAIL_ENABLED and TAIL_CONNECTED),
         bool(GEAR_MAIN_ENABLED and EARS_ENABLED and EARS_CONNECTED),
@@ -4940,7 +4951,7 @@ def display_signatures():
         audio.song_title if song_recent else "",
     )
 
-    return urgent_sig, detail_sig
+    return urgent_sig, face_sig, detail_sig
 
 
 async def display_task():
@@ -4954,10 +4965,8 @@ async def display_task():
     """
     Keep the collar e-paper visually close to the live state.
 
-    V8.4 could visibly lag because mood/RF changes requested a full refresh but
-    then waited behind the full-refresh cooldown. V8.5 instead uses a partial
-    refresh for live changes and reserves full refreshes for boot, explicit
-    refresh requests, and periodic ghosting cleanup.
+    EpaperPlan decides when, epaper_panel.py decides how: quick, or a full refresh
+    that cleans the panel.
     """
     plan = EpaperPlan()
 
@@ -4970,19 +4979,16 @@ async def display_task():
                 continue
 
             now = time.monotonic()
-            urgent_sig, detail_sig = display_signatures()
+            signatures = display_signatures()
             forced = force_epaper_refresh.is_set()
             if forced:
                 force_epaper_refresh.clear()
 
-            kind = plan.next(now, urgent_sig, detail_sig, forced)
-            if kind:
-                refresh = epaper_full_refresh if kind == "full" else epaper_partial_refresh
+            if forced or plan.due(now, signatures):
+                clean = forced or epaper.needs_cleaning(now)
                 async with epaper_lock:
-                    refreshed = await asyncio.to_thread(refresh)
-                plan.done(time.monotonic(), kind, urgent_sig, detail_sig, refreshed)
-                if refreshed:
-                    LOGGER.info("[EPD] %s refresh (%d since cleaning)", kind, plan.partials)
+                    kind = await asyncio.to_thread(lambda: epaper_show(build_screen(), clean))
+                plan.done(time.monotonic(), signatures, bool(kind))
 
         except Exception as e:
             print(f"[EPD] refresh error: {e}")
@@ -5044,6 +5050,7 @@ def write_status_snapshot():
         },
         "audio": {
             "available": audio.available,
+            "microphone_silent": audio.mic_silent,
             "device": audio.device,
             "dbfs": round(audio.dbfs, 1),
             "level": round(audio.level, 3),

@@ -13,6 +13,14 @@ import pet_life
 import wolf_face
 
 
+def load_numpy():
+    try:
+        import numpy
+        return numpy
+    except ImportError:
+        return None
+
+
 def life(seed=1):
     return pet_life.PetLife(random.Random(seed))
 
@@ -133,6 +141,7 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         cp = self.cp
         cp.STEALTH = False
         cp.LIFE_ENABLED = True
+        cp.MOOD_HOLD_SECONDS = 0.0
         cp.esp.__init__()
         cp.esp.connected = cp.esp.handshake = True
         cp.esp.light_lux = 200.0
@@ -147,7 +156,7 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
     def evening(self, hours=4):
         """Counts display changes and mood changes while nothing happens."""
         cp, clock = self.cp, mock.MagicMock(wraps=datetime)
-        moods, shown, refreshes, plan, cleaned = [], set(), 0, cp.EpaperPlan(), 0
+        moods, shown, refreshes, plan = [], set(), 0, cp.EpaperPlan()
         activities = random.Random(9)
         start = datetime(2026, 12, 27, 19, 0)
         for tick in range(0, int(hours * 3600), 2):
@@ -158,17 +167,13 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
                 if tick % 10 == 0:                      # somebody wears it
                     cp.esp.motion_class = activities.choice(("NORMAL", "NORMAL", "NOTICEABLE"))
                 cp.update_world()
-                urgent, detail = cp.display_signatures()
-            kind = plan.next(now, urgent, detail)
-            if kind:
-                plan.done(now, kind, urgent, detail)
+                signatures = cp.display_signatures()
+            if plan.due(now, signatures):
+                plan.done(now, signatures)
                 refreshes += 1
-                cleaned += kind == "full"
-                self.assertLessEqual(plan.partials, cp.MAX_PARTIAL_REFRESHES)
             if not moods or moods[-1] != cp.world.mood:
                 moods.append(cp.world.mood)
             shown.add(cp.world.thought)
-        self.cleaned = cleaned / hours
         return moods, shown, refreshes / hours
 
     def test_quiet_evening(self):
@@ -177,7 +182,7 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         self.cp.world.__init__()
         old_moods, _, old_per_hour = self.evening()
         print(f"quiet evening: moods {len(set(old_moods))} -> {len(set(moods))}, thoughts {len(shown)}, "
-              f"display refreshes per hour {old_per_hour:.0f} -> {per_hour:.0f}, of these {self.cleaned:.0f} cleaning")
+              f"display refreshes per hour {old_per_hour:.0f} -> {per_hour:.0f}")
         self.assertGreaterEqual(len(set(moods)), 3)
         self.assertGreater(len(shown), 10)
         self.assertLess(per_hour, 90)
@@ -221,6 +226,53 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mood("idle"), ("sleepy", "stealth"))
             cp.STEALTH = cp.LIFE_ENABLED = False
             self.assertEqual(mood("idle"), ("idle", "neural 80%"))
+
+    def test_moods_do_not_flicker(self):
+        cp = self.cp
+        cp.MOOD_HOLD_SECONDS = 8.0
+        cp.neural.available, cp.neural.confidence = True, 0.1       # hesitating network
+        self.addCleanup(cp.neural.__init__)
+        cp.mind.curiosity = 1.0
+        cp.mind.life.next_drift = 1e9
+        with mock.patch.object(cp, "petmind_mode", return_value="LIVE"), mock.patch.object(cp, "update_neural"), \
+                mock.patch.object(cp.time, "monotonic") as clock:
+            def mood(now, expression):
+                clock.return_value = now
+                cp.neural.held_expression = expression
+                cp.update_world()
+                return cp.world.mood
+            self.assertEqual(mood(5000, "idle"), "idle")
+            self.assertEqual(mood(5010, "searching"), "searching")
+            self.assertEqual(mood(5012, "idle"), "searching")        # held
+            self.assertEqual(mood(5013, "startled"), "startled")     # real event at once
+            self.assertEqual(mood(5022, "idle"), "idle")
+            cp.STEALTH = True
+            self.assertEqual(mood(5023, "idle"), "sleepy")
+
+    @unittest.skipIf(load_numpy() is None, "needs numpy")
+    def test_dead_microphone_is_noticed(self):
+        np, cp = load_numpy(), self.cp
+        cp.mic_check.__init__()
+        rng = np.random.default_rng(1)
+        noise = (rng.normal(0, 1e-3, 2 * 1024) * 2 ** 31).astype("<i4").tobytes()
+        zeros = bytes(len(noise))
+        now = [6000.0]
+
+        def play(chunk, seconds):
+            for _ in range(int(seconds * 10)):
+                now[0] += 0.1
+                with mock.patch.object(cp.time, "monotonic", return_value=now[0]):
+                    cp._process_audio_chunk(chunk)
+        play(noise, 30)
+        self.assertFalse(cp.audio.mic_silent)
+        play(zeros, 5)
+        self.assertFalse(cp.audio.mic_silent)                        # short gap
+        play(zeros, 25)
+        self.assertTrue(cp.audio.mic_silent)
+        play(noise, 2)
+        self.assertTrue(cp.audio.mic_silent and cp.mic_check.crackles(now[0]))
+        play(noise, 40)
+        self.assertFalse(cp.audio.mic_silent or cp.mic_check.crackles(now[0]))
 
     def test_friend_returns_and_memory_file(self):
         cp = self.cp
