@@ -15,7 +15,7 @@
 #include <Wire.h>
 #include "collarpet_lora.h"
 
-static const char *REMOTE_VERSION = "5.1.0";
+static const char *REMOTE_VERSION = "5.1.1";
 
 #define ENABLE_NEOPIXELS 1
 #define ENABLE_LOCAL_BH1750 0
@@ -79,6 +79,10 @@ static constexpr int LORA_MOSI_PIN = 10;
 
 // Radio settings are shared with the collar: see collarpet_lora.h.
 static constexpr uint32_t LORA_MASTER_BEACON_MS = 30000;
+// State from the bridge remote. Same limits as in the collar's own LoRa code.
+static constexpr uint32_t LORA_STATE_MIN_GAP_MS = 5000;
+static constexpr uint32_t LORA_STATE_REFRESH_MS = 45000;
+static constexpr uint32_t LORA_STATE_RESERVE_MS = 15000;  // airtime kept for commands
 static constexpr uint32_t LORA_QUERY_MS = 5000;        // while searching
 static constexpr uint32_t LORA_KEEPALIVE_MS = 30000;   // once connected
 static constexpr uint32_t LORA_MASTER_STALE_MS = 90000;
@@ -144,6 +148,8 @@ const char *linkNotice = "";              // shown in the menu title
 // e-paper, so they only set these flags for loop().
 volatile bool bleMasterPending = false;
 volatile bool bleStatePending = false;
+bool bridgeStateValid = false;        // the Pi has sent a state since we became master
+bool loraStateWanted = false;         // a remote has just joined
 volatile bool bleGoodNightPending = false;
 
 // Short local acknowledgement flash whenever the remote sends an action.
@@ -1127,6 +1133,7 @@ String masterBeaconPacket() {
 }
 
 void becomeMaster();
+bool loraSend(const String &payload, uint32_t reserveMs = 0);
 void leaveCollar() {
     masterIsCollar = false;
     collarHasKey = false;
@@ -1206,14 +1213,14 @@ void makeRemoteId() {
              (unsigned long)((uint32_t)mac));
 }
 
-bool loraSend(const String &payload) {
+bool loraSend(const String &payload, uint32_t reserveMs) {
     if (!loraOK) return false;
 
     // Listen first: another device may be talking.
     uint32_t waitStart = millis();
     while (radio.getRSSI(false) > cplora::BUSY_RSSI_DBM && millis() - waitStart < 600) delay(10 + random(40));
 
-    if (!loraAirtime.take(millis(), radio.getTimeOnAir(payload.length()) / 1000 + 1)) {
+    if (!loraAirtime.take(millis(), radio.getTimeOnAir(payload.length()) / 1000 + 1, reserveMs)) {
         Serial.println("[LORA] airtime used up, packet skipped");
         return false;
     }
@@ -1250,15 +1257,19 @@ String loraStatePacket() {
     // CP2 carries only state that is useful to the wearer. Diagnostic telemetry
     // (GPS, pulse, environmental sensors, BLE density, ESP handshake) stays on
     // the master's BLE link and diagnostic pages; it is not rebroadcast on LoRa.
+    // Percentages are rounded: they change all the time, and every change would
+    // cost half a second of airtime and redraw every display.
+    int confidence = state.moodConfidence < 0 ? -1 : (state.moodConfidence + 5) / 10 * 10;
+    int battery = state.piBatteryPercent < 0 ? state.piBatteryPercent : (state.piBatteryPercent + 2) / 5 * 5;
     String p = "CP2|PET|";
     p += remoteId; p += "|";
     p += state.mood; p += ",";
-    p += String(state.moodConfidence); p += ",";
+    p += String(confidence); p += ",";
     p += state.activity; p += ",";
-    p += state.reason; p += ",";
+    p += strncmp(state.reason, "neural", 6) == 0 ? "neural" : state.reason; p += ",";
     p += String(state.stealth ? 1 : 0); p += ",";
     p += String(state.mirrorActive ? 1 : 0); p += ",";
-    p += String(state.piBatteryPercent); p += ",";
+    p += String(battery); p += ",";
     p += String(state.songConfidence); p += ",";
     p += String(state.gearEnabled ? 1 : 0); p += ",";
     p += String(state.tailEnabled ? 1 : 0); p += ",";
@@ -1273,7 +1284,8 @@ String loraStatePacket() {
     String safeTitle = String(state.songTitle);
     safeArtist.replace(",", " "); safeArtist.replace("|", " ");
     safeTitle.replace(",", " "); safeTitle.replace("|", " ");
-    p += safeArtist; p += ","; p += safeTitle;
+    p += safeArtist; p += ","; p += safeTitle; p += ",";
+    p += String(state.collarLedPercent);
     return p;
 }
 
@@ -1290,7 +1302,7 @@ void applyLoRaPetState(String payload) {
     lastPayload = payload;
     String oldTitle = state.songTitle;
 
-    // 18 fields from remotes, 21 from the collar.
+    // 19 fields from remotes (18 before v5.1.1), 21 from the collar.
     String fields[21];
     int count = 0, start = 0;
     while (count < 21) {
@@ -1712,6 +1724,7 @@ void handleLoRaPacket(const String &packet) {
 
         if (remoteRole == ROLE_MASTER) {
             loraSend(masterBeaconPacket());
+            loraStateWanted = true;
         }
         return;
     }
@@ -1822,6 +1835,23 @@ void handleLoRaPacket(const String &packet) {
     }
 }
 
+void sendBridgeState() {
+    static String lastPacket;
+    static uint32_t lastSentMs = 0;
+    static uint32_t lastTryMs = 0;
+    uint32_t now = millis();
+    if (lastTryMs != 0 && now - lastTryMs < LORA_STATE_MIN_GAP_MS) return;
+
+    String packet = loraStatePacket();
+    if (packet == lastPacket && !loraStateWanted && now - lastSentMs < LORA_STATE_REFRESH_MS) return;
+    lastTryMs = now;
+    if (loraSend(packet, LORA_STATE_RESERVE_MS)) {
+        lastPacket = packet;
+        lastSentMs = now;
+        loraStateWanted = false;
+    }
+}
+
 void serviceLoRa() {
     if (bleMasterPending) {
         bleMasterPending = false;
@@ -1829,7 +1859,12 @@ void serviceLoRa() {
     }
     if (bleStatePending) {
         bleStatePending = false;
-        if (remoteRole == ROLE_MASTER) loraSend(loraStatePacket());
+        bridgeStateValid = true;
+    }
+    if (remoteRole != ROLE_MASTER) {
+        bridgeStateValid = false;
+    } else if (bridgeStateValid) {
+        sendBridgeState();
     }
     if (!loraOK) return;
 
