@@ -29,6 +29,6 @@ A face with the name of a mood is used for that mood. `REASONS` connects a face 
 
 ## On the display
 
-- The expression varies a little with each new thought, so it needs no additional e-paper refreshes.
+- The expression varies a little with each new thought, so it needs no e-paper refreshes of its own.
 - If drawing fails, the finished picture is shown instead. `COLLARPET_FACES=drawings` always uses the pictures.
 - The remotes and the shutdown and reboot screens still use the finished pictures.

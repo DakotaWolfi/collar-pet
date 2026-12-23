@@ -2,7 +2,8 @@
 
 Pure logic without hardware access. collarpet.py asks, this module answers:
   - it never opens a Bluetooth connection and never sends anything itself
-  - thoughts change with the clock on the display, so the e-paper is not refreshed more often
+  - thoughts change together with the clock on the display and only every few minutes,
+    because every change of an e-paper leaves a faint shadow
   - ear positions stay inside the 3..5 range that active mode always used
 """
 import math
@@ -14,7 +15,8 @@ THOUGHT_CHARS = 21
 THOUGHT_LINES = 2
 RETURN_SECONDS = 30 * 60        # somebody away for this long is greeted again
 GREETING_GAP = 20.0             # in a crowd, not everybody gets a greeting
-GREETING_SECONDS = 12.0
+GREETING_SECONDS = 15.0
+THOUGHT_MINUTES = 5
 ATTENTION_GAP = 10.0            # pressing the button quickly counts once
 DRIFT_WAIT = (180.0, 420.0)
 DRIFT_LENGTH = (20.0, 40.0)
@@ -129,7 +131,7 @@ class PetLife:
         if now - self.last_attention >= ATTENTION_GAP:
             self.attention_count += 1
         self.last_attention = now
-        self._react("happy", "being petted", self.rng.choice(PETTED), now, 6.0 + 10.0 * self.bond)
+        self._react("happy", "being petted", self.rng.choice(PETTED), now, 10.0 + 8.0 * self.bond)
 
     def calm(self):
         self.reaction = ("", "", 0.0)
@@ -156,8 +158,8 @@ class PetLife:
 
     def _react(self, mood, reason, thought, now, seconds):
         self.reaction = (mood, reason, now + seconds)
-        # The words stay a little longer than the face, so that they can be read.
-        self.event_thought = (thought, now + max(seconds, 20.0))
+        # Words and face end together: one display refresh instead of two.
+        self.event_thought = (thought, now + seconds)
 
     # -- mood -----------------------------------------------------------
     def reacting(self, now):
@@ -185,7 +187,7 @@ class PetLife:
 
     # -- thoughts -------------------------------------------------------
     def think(self, now, clock, mood, boredom=0.0, stealth=False, song="", friends=0):
-        """The line under the status. New at most once per displayed minute or per mood."""
+        """The line under the status. New every five minutes or with another mood."""
         if stealth:
             self.thought_key = None
             self.thought = ""
@@ -195,7 +197,7 @@ class PetLife:
             self.thought = text
             self.thought_key = None
             return text
-        key = (clock.strftime("%H:%M"), mood)
+        key = (clock.hour, clock.minute // THOUGHT_MINUTES, mood)
         if key == self.thought_key:
             return self.thought
         lines = list(THOUGHTS.get(mood, THOUGHTS["idle"]))

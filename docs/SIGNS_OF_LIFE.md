@@ -13,9 +13,17 @@
 ## Limits
 
 - It never opens a Bluetooth connection. Gear moves only in active mode, as before.
-- Thoughts change together with the clock. In a simulated quiet evening the display changes about 80 times per hour instead of 60.
+- Thoughts change every five minutes, with the mood, or when something happens. See [the e-paper](#the-e-paper).
 - Stealth hides thoughts and greetings.
 - With PetMind in `LIVE` mode the neural network chooses the mood. Petting and greetings interrupt it for a few seconds. Music and wandering moods only step in while the network says idle (music also when sleepy), which is about nine times out of ten on the collar.
 - Age, bond and the badges that were met are stored in `state/pet_memory.json`.
 
 Switch everything off with `COLLARPET_LIFE=0` in the environment of the service.
+
+## The e-paper
+
+A quick refresh only drives the pixels that differ between the new and the *previous* picture in the controller. The program has to deliver both. Up to 9.10.1 the previous picture was never updated, so old lines stayed visible, and a changing face made that obvious.
+
+- Mood, thought, song, stealth and a lost link are shown after two seconds. Everything else waits and is collected for 15 seconds. The activity (resting, active) never causes a refresh, it changes together with the next one.
+- Values that are not on the screen no longer cause a refresh, and an identical picture is not sent.
+- After six quick refreshes the next new face comes with a full, flashing refresh that cleans the panel. After twelve, any change does. At most every two minutes.

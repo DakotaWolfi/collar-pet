@@ -31,7 +31,8 @@ else:
     step("LoRa protocol (no C++ compiler found)", False)
 
 # Independent of each other, so they run at the same time.
-suites = {"Pi runtime": "test_pi_lora.py", "Pi song library": "test_pi_songdb.py", "Pi signs of life": "test_pi_life.py"}
+suites = {"Pi runtime": "test_pi_lora.py", "Pi song library": "test_pi_songdb.py", "Pi signs of life": "test_pi_life.py",
+          "Pi e-paper": "test_pi_epaper.py"}
 running = {name: subprocess.Popen([sys.executable, str(ROOT / "tests" / file)], stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT) for name, file in suites.items()}
 for name, process in running.items():

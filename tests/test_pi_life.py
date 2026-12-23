@@ -29,13 +29,13 @@ class Logic(unittest.TestCase):
             self.assertTrue(line.isascii(), line)
             self.assertEqual(" ".join(pet_life.wrap(line)), line)
 
-    def test_thought_changes_only_with_minute_or_mood(self):
+    def test_thought_changes_every_five_minutes_or_with_the_mood(self):
         pet, start, seen = life(), datetime(2026, 12, 27, 20, 0), []
         for tick in range(3000):                    # ten minutes at 5 Hz
             text = pet.think(tick * 0.2, start + timedelta(seconds=tick * 0.2), "idle")
             if not seen or seen[-1] != text:
                 seen.append(text)
-        self.assertEqual(len(seen), 10)
+        self.assertEqual(len(seen), 2)
         self.assertEqual(pet.think(700, start, "idle", stealth=True), "")
 
     def test_greetings(self):
@@ -147,21 +147,28 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
     def evening(self, hours=4):
         """Counts display changes and mood changes while nothing happens."""
         cp, clock = self.cp, mock.MagicMock(wraps=datetime)
-        moods, shown, refreshes, previous = [], set(), 0, None
+        moods, shown, refreshes, plan, cleaned = [], set(), 0, cp.EpaperPlan(), 0
+        activities = random.Random(9)
         start = datetime(2026, 12, 27, 19, 0)
         for tick in range(0, int(hours * 3600), 2):
             now = 10_000.0 + tick
             clock.now.return_value = start + timedelta(seconds=tick)
             with mock.patch.object(cp.time, "monotonic", return_value=now), mock.patch.object(cp, "datetime", clock):
                 cp.mind.last_update = now - 2.0 if tick else now
+                if tick % 10 == 0:                      # somebody wears it
+                    cp.esp.motion_class = activities.choice(("NORMAL", "NORMAL", "NOTICEABLE"))
                 cp.update_world()
-                signature = cp.display_signatures()
-            if signature != previous:
+                urgent, detail = cp.display_signatures()
+            kind = plan.next(now, urgent, detail)
+            if kind:
+                plan.done(now, kind, urgent, detail)
                 refreshes += 1
-                previous = signature
+                cleaned += kind == "full"
+                self.assertLessEqual(plan.partials, cp.MAX_PARTIAL_REFRESHES)
             if not moods or moods[-1] != cp.world.mood:
                 moods.append(cp.world.mood)
             shown.add(cp.world.thought)
+        self.cleaned = cleaned / hours
         return moods, shown, refreshes / hours
 
     def test_quiet_evening(self):
@@ -170,10 +177,10 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         self.cp.world.__init__()
         old_moods, _, old_per_hour = self.evening()
         print(f"quiet evening: moods {len(set(old_moods))} -> {len(set(moods))}, thoughts {len(shown)}, "
-              f"display changes per hour {old_per_hour:.0f} -> {per_hour:.0f}")
+              f"display refreshes per hour {old_per_hour:.0f} -> {per_hour:.0f}, of these {self.cleaned:.0f} cleaning")
         self.assertGreaterEqual(len(set(moods)), 3)
         self.assertGreater(len(shown), 10)
-        self.assertLess(per_hour, 100)
+        self.assertLess(per_hour, 90)
 
     def test_party_in_the_dark(self):
         cp = self.cp

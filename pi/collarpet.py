@@ -95,7 +95,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.10.1-alive"
+VERSION = "9.10.2-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -255,9 +255,11 @@ LUMA_MIN_CONFIDENCE = float(os.environ.get("COLLARPET_LUMA_MIN_CONFIDENCE", "0.5
 # E-paper responsiveness.
 # Mood/status changes use fast partial refreshes; a slower full refresh is only
 # used periodically to clean accumulated ghosting.
-FULL_REFRESH_MIN_INTERVAL = 45.0
-PARTIAL_REFRESH_INTERVAL = 1.25
-MAX_PARTIAL_REFRESHES = 18
+FULL_REFRESH_MIN_INTERVAL = 120.0
+PARTIAL_REFRESH_INTERVAL = 2.0      # mood, thought, song, stealth, lost link
+DETAIL_REFRESH_INTERVAL = 15.0      # clock, battery, names
+CLEAN_AFTER_PARTIALS = 6            # clean the panel together with the next new face ...
+MAX_PARTIAL_REFRESHES = 12          # ... or with any change after this many
 DISPLAY_LOOP_INTERVAL = 0.20
 EPAPER_ENABLED = os.environ.get("COLLARPET_EPAPER", "auto").strip().lower()
 if EPAPER_ENABLED == "auto":
@@ -4680,7 +4682,8 @@ def build_screen():
     draw.text((x, y), mood or "IDLE", font=FONT, fill=0); y += line
     draw.text((x, y), activity or "RESTING", font=FONT, fill=0); y += line
 
-    if reason and reason.lower() not in ("quiet", "none", "-"):
+    # "neural 84%" is for the remotes and the log; here it only wears the panel.
+    if reason and reason.lower() not in ("quiet", "none", "-") and not reason.startswith("neural"):
         draw.text((x, y), reason, font=FONT, fill=0); y += line
 
     song_recent = bool(audio.song_title and time.monotonic() - audio.song_last_seen <= 8.0)
@@ -4820,57 +4823,83 @@ def _export_epaper_frame(image):
 
 
 
+# What the panel shows now, as sent. None: unknown, so only a full refresh is safe.
+_epd_shown = None
+
+
+def _epaper_show(image, full):
+    """Returns True when the panel was really refreshed."""
+    global _epd_shown
+    epd = EPD()
+    buf = bytes(epd.getbuffer(image))
+    previous = _epd_shown
+    if not full and buf == previous:
+        return False
+    _epd_shown = None                   # stays unknown if anything below fails
+    try:
+        epd.init()
+        restore_i2s_clk()
+        if full or previous is None:
+            epd.displayPartBaseImage(buf)
+        else:
+            epd.displayPartial(buf, previous)
+        _epd_shown = buf
+        _export_epaper_frame(image)
+    finally:
+        _epd_finish(epd)
+    return True
+
+
 def epaper_power_screen(action):
     if not EPAPER_AVAILABLE:
         LOGGER.info("e-paper power screen skipped: display unavailable")
         return
-    epd = EPD()
-    image = build_power_screen(action)
-    buf = epd.getbuffer(image)
-    try:
-        epd.init()
-        restore_i2s_clk()
-        epd.displayPartBaseImage(buf)
-        _export_epaper_frame(image)
-    finally:
-        _epd_finish(epd)
+    _epaper_show(build_power_screen(action), full=True)
 
 
 def epaper_full_refresh():
-    if not EPAPER_AVAILABLE:
-        return
-    epd = EPD()
-    image = build_screen()
-    buf = epd.getbuffer(image)
-    try:
-        epd.init()
-        restore_i2s_clk()
-        epd.displayPartBaseImage(buf)
-        _export_epaper_frame(image)
-    finally:
-        _epd_finish(epd)
+    return bool(EPAPER_AVAILABLE) and _epaper_show(build_screen(), full=True)
 
 
 def epaper_partial_refresh():
-    if not EPAPER_AVAILABLE:
-        return
-    epd = EPD()
-    image = build_screen()
-    buf = epd.getbuffer(image)
-    try:
-        epd.init()
-        restore_i2s_clk()
-        epd.displayPartial(buf)
-        _export_epaper_frame(image)
-    finally:
-        _epd_finish(epd)
+    return bool(EPAPER_AVAILABLE) and _epaper_show(build_screen(), full=False)
+
+
+class EpaperPlan:
+    """Decides when the e-paper is refreshed, and when it is cleaned."""
+
+    def __init__(self):
+        self.urgent = self.detail = None
+        self.last_full = self.last_refresh = -math.inf
+        self.partials = 0
+        self.started = False
+
+    def next(self, now, urgent, detail, forced=False):
+        if forced or not self.started:
+            return "full"
+        since = now - self.last_refresh
+        new_face = urgent != self.urgent
+        if not ((new_face and since >= PARTIAL_REFRESH_INTERVAL)
+                or (detail != self.detail and since >= DETAIL_REFRESH_INTERVAL)):
+            return None
+        worn = self.partials >= (CLEAN_AFTER_PARTIALS if new_face else MAX_PARTIAL_REFRESHES)
+        return "full" if worn and now - self.last_full >= FULL_REFRESH_MIN_INTERVAL else "partial"
+
+    def done(self, now, kind, urgent, detail, refreshed=True):
+        self.urgent, self.detail, self.started = urgent, detail, True
+        if not refreshed:               # the picture had not changed
+            return
+        self.last_refresh = now
+        if kind == "full":
+            self.last_full, self.partials = now, 0
+        else:
+            self.partials += 1
 
 
 def display_signatures():
     items = visible_devices()
     primary = choose_primary(items)
 
-    membership = tuple(sorted((d.dev_id, d.dev_type) for d in items))
     primary_id = None if not primary else (primary.dev_id, primary.dev_type)
     if LIFE_ENABLED:
         # Chosen here, so that a new thought and the new minute share one refresh.
@@ -4881,45 +4910,37 @@ def display_signatures():
             sum(1 for d in items if d.is_badge),
         )
 
-    full_sig = (
+    # Worth a refresh at once.
+    announcing = bool(_song_announce_title and time.monotonic() < _song_announce_until)
+    urgent_sig = (
         world.mood,
-        world.activity,
-        primary_id,
-        membership,
+        world.thought,
         STEALTH,
-        esp.connected,
-        remote.connected,
-        bool(lora.remotes_online()),
-        bool(_song_announce_title and time.monotonic() < _song_announce_until),
-        _song_announce_artist if time.monotonic() < _song_announce_until else "",
-        _song_announce_title if time.monotonic() < _song_announce_until else "",
+        bool(esp.connected and esp.handshake),
+        announcing,
+        _song_announce_artist if announcing else "",
+        _song_announce_title if announcing else "",
     )
 
-    # Keep normal sensor jitter from hammering the e-paper.
+    # Can wait and is collected. Only what build_screen() really draws belongs here.
+    # The activity is left out: it flips all the time while the collar is worn, and
+    # the next refresh, at the latest with the clock, shows it anyway.
+    song_recent = bool(audio.song_title and time.monotonic() - audio.song_last_seen <= 8.0)
     detail_sig = (
+        datetime.now().strftime("%H:%M"),
+        "" if world.reason.startswith("neural") else world.reason,
+        remote.connected,
+        bool(lora.remotes_online()),
         pi_battery_label(),
         gear_battery_value(gear_manager),gear_battery_value(ear_manager),
         bool(GEAR_MAIN_ENABLED and TAIL_ENABLED and TAIL_CONNECTED),
         bool(GEAR_MAIN_ENABLED and EARS_ENABLED and EARS_CONNECTED),
         primary_id,
-        None if not primary else round(primary.rssi / 5) * 5,
-        world.light_desc,
-        esp.gps.fix,
-        esp.gps.confidence,
-        # Quantize BPM so normal beat-to-beat jitter does not hammer the e-paper.
-        esp.pulse.present,
-        esp.pulse.contact,
-        esp.pulse.valid,
-        None if esp.pulse.bpm is None else round(esp.pulse.bpm / 5) * 5,
-        round(esp.pulse.quality / 10) * 10,
-        datetime.now().strftime("%H:%M"),
-        world.thought,
-        audio.song_artist if time.monotonic() - audio.song_last_seen <= 8.0 else "",
-        audio.song_title if time.monotonic() - audio.song_last_seen <= 8.0 else "",
-        round(audio.song_confidence * 20) * 5 if audio.song_title else 0,
+        audio.song_artist if song_recent else "",
+        audio.song_title if song_recent else "",
     )
 
-    return full_sig, detail_sig
+    return urgent_sig, detail_sig
 
 
 async def display_task():
@@ -4938,12 +4959,7 @@ async def display_task():
     refresh for live changes and reserves full refreshes for boot, explicit
     refresh requests, and periodic ghosting cleanup.
     """
-    last_full_sig = None
-    last_detail_sig = None
-    last_full = 0.0
-    last_partial = 0.0
-    partial_count = 0
-    first = True
+    plan = EpaperPlan()
 
     while not stop_event.is_set():
         try:
@@ -4954,45 +4970,19 @@ async def display_task():
                 continue
 
             now = time.monotonic()
-            full_sig, detail_sig = display_signatures()
+            urgent_sig, detail_sig = display_signatures()
             forced = force_epaper_refresh.is_set()
-
             if forced:
                 force_epaper_refresh.clear()
 
-            cleanup_due = (
-                not first
-                and partial_count >= MAX_PARTIAL_REFRESHES
-                and now - last_full >= FULL_REFRESH_MIN_INTERVAL
-            )
-
-            if first or forced or cleanup_due:
+            kind = plan.next(now, urgent_sig, detail_sig, forced)
+            if kind:
+                refresh = epaper_full_refresh if kind == "full" else epaper_partial_refresh
                 async with epaper_lock:
-                    await asyncio.to_thread(epaper_full_refresh)
-
-                first = False
-                last_full_sig = full_sig
-                last_detail_sig = detail_sig
-                last_full = time.monotonic()
-                last_partial = last_full
-                partial_count = 0
-
-            else:
-                live_changed = (
-                    full_sig != last_full_sig
-                    or detail_sig != last_detail_sig
-                )
-
-                if live_changed and now - last_partial >= PARTIAL_REFRESH_INTERVAL:
-                    async with epaper_lock:
-                        await asyncio.to_thread(epaper_partial_refresh)
-
-                    # A partial refresh displayed the complete current frame, so
-                    # both signatures now match what is actually on the panel.
-                    last_full_sig = full_sig
-                    last_detail_sig = detail_sig
-                    last_partial = time.monotonic()
-                    partial_count += 1
+                    refreshed = await asyncio.to_thread(refresh)
+                plan.done(time.monotonic(), kind, urgent_sig, detail_sig, refreshed)
+                if refreshed:
+                    LOGGER.info("[EPD] %s refresh (%d since cleaning)", kind, plan.partials)
 
         except Exception as e:
             print(f"[EPD] refresh error: {e}")
