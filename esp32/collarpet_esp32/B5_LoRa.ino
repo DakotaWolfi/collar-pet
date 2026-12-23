@@ -60,6 +60,7 @@ struct LoRaRemote {
   char id[cplora::ID_SIZE] = {0};
   uint32_t lastSeenMs = 0;
   int16_t rssi = -127;
+  bool off = false;  // it said goodbye before it was switched off
 };
 LoRaRemote loraRemotes[8];
 
@@ -170,13 +171,38 @@ void loraSawRemote(const char *id, int16_t rssi) {
   }
   slot->lastSeenMs = millis();
   slot->rssi = rssi;
+  slot->off = false;
+}
+
+void loraRemoteOff(const char *id) {
+  for (LoRaRemote &r : loraRemotes)
+    if (strcmp(r.id, id) == 0) r.off = true;
+}
+
+// One digit per numbered remote: 0 not seen since the collar started, 1 here,
+// 2 lost (out of range or empty), 3 switched off. Radio is the only way to tell:
+// a remote missing on Bluetooth may simply be a few metres too far away.
+String loraPresence() {
+  String digits;
+#ifdef COLLARPET_REMOTE_IDS
+  static const char *const ids[] = {COLLARPET_REMOTE_IDS};
+  for (const char *id : ids) {
+    char digit = '0';
+    for (const LoRaRemote &r : loraRemotes) {
+      if (strcmp(r.id, id) != 0) continue;
+      digit = r.off ? '3' : millis() - r.lastSeenMs > LORA_REMOTE_STALE_MS ? '2' : '1';
+    }
+    digits += digit;
+  }
+#endif
+  return digits;
 }
 
 int loraRemoteCount(int16_t *weakest = nullptr) {
   int count = 0;
   int16_t low = 0;
   for (const LoRaRemote &r : loraRemotes) {
-    if (!r.id[0] || millis() - r.lastSeenMs > LORA_REMOTE_STALE_MS) continue;
+    if (!r.id[0] || r.off || millis() - r.lastSeenMs > LORA_REMOTE_STALE_MS) continue;
     count++;
     if (r.rssi < low) low = r.rssi;
   }
@@ -296,7 +322,7 @@ void loraSendNext(uint32_t now) {
   }
   if (loraLastStateMs && now - loraLastStateMs < LORA_STATE_MIN_GAP_MS) return;
   String state = piHandshake && loraPetState.length() ? loraPetState : loraStateWithoutPi();
-  state += "," + String(loraLightClass());
+  state += "," + String(loraLightClass()) + "," + loraPresence();
   if (state == loraLastState && now - loraLastStateMs < LORA_STATE_REFRESH_MS) return;
 
   String packet = "CP2|PET|" + String(collarId) + "|" + state;
@@ -316,6 +342,10 @@ void loraTellRemotes(const char *action, const char *except) {
   if (!cplora::buildPower(packet, sizeof(packet), COLLARPET_LORA_KEY, loraNonce, collarId, ++seq, action, except)) return;
   loraEnqueue(packet);
   loraEnqueue(packet);  // nobody confirms this one; the number makes repeats harmless
+  if (strcmp(action, "SHUTDOWN") == 0) {
+    for (LoRaRemote &r : loraRemotes)
+      if (r.id[0] && strcmp(r.id, except) != 0) r.off = true;  // one that missed it reports again
+  }
   if (!COLLARPET_LORA_KEY_SET) {
     // For remotes with firmware v4.6. Newer ones ignore it.
     snprintf(packet, sizeof(packet), "CP1|POWER|%s|ALL|%s", collarId, action);
@@ -447,6 +477,8 @@ void loraReceive() {
     // Remotes repeat this as a keep-alive. The regular beacon covers those that
     // already know the collar, so answer at most every 10 s.
     if (millis() - loraLastBeaconMs >= 10000) loraBeaconDue = true;
+  } else if (cplora::startsWith(packet, "CP1|BYE|")) {
+    loraRemoteOff(packet + 8);
   } else if (cplora::startsWith(packet, "CP1|CANDIDATE|")) {
     loraSawRemote(packet + 14, rssi);
     loraBeaconDue = true;  // stop the election, the collar is master

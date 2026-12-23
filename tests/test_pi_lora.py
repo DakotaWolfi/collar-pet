@@ -144,12 +144,28 @@ class PiLoRa(unittest.IsolatedAsyncioTestCase):
         cp.REMOTE_TRANSPORT = "lora"
         self.assertFalse(cp.remote_uses_ble())
 
+    async def test_light_sensor_strength(self):
+        cp = self.cp
+        self.addCleanup(setattr, cp, "LED_AMBIENT", cp.LED_AMBIENT)
+        percent = cp.COLLAR_LED_PERCENT
+        for index, name in enumerate(cp.LED_AMBIENT_MODES):
+            cp.remote_command_handler("lora:AABBCCDDEEFF", f"COLLAR_LED|AMBIENT|{name}".encode())
+            self.assertEqual(cp.LED_AMBIENT, name)
+            self.assertEqual(cp.vu_indexes()[3], str(index))
+            cp.LED_AMBIENT = "NORMAL"
+            cp.load_runtime_settings()
+            self.assertEqual(cp.LED_AMBIENT, name)          # survives a restart
+        cp.remote_command_handler("lora:AABBCCDDEEFF", b"COLLAR_LED|AMBIENT|MAXIMUM")
+        self.assertEqual(cp.LED_AMBIENT, "HIGH")
+        self.assertEqual(cp.COLLAR_LED_PERCENT, percent)    # the level itself is untouched
+        self.assertIsNotNone(lora_link.parse_command("LORA_CMD AABBCCDDEEFF -60 COLLAR_LED|AMBIENT|OFF"))
+
     async def test_state_fields(self):
         cp = self.cp
         cp.world.mood, cp.world.activity, cp.world.reason = "happy", "WALKING, fast|x", "neural 63%"
         first = lora_link.pet_fields(cp.remote_payload_signature())
         fields = first.split(",")
-        self.assertEqual(len(fields), 20)      # the ESP adds the light class as the 21st
+        self.assertEqual(len(fields), 20)      # the ESP adds the light class and the remotes
         self.assertEqual(fields[0], "happy")
         self.assertEqual(fields[2:4], ["WALKING fast x", "neural"])
         cp.world.reason = "neural 64%"         # must not cost another transmission
@@ -158,10 +174,10 @@ class PiLoRa(unittest.IsolatedAsyncioTestCase):
     async def test_worst_case_fits_the_packet(self):
         sig = ("m" * 40, 100, "9.5.5-vu-gear", 999, 99, 180, True, 99999, 999, 1100, True, True, True,
                100, "a" * 90, "t\u00e4" * 90, 100, "x" * 40, "r" * 40, 100) + (True,) * 8
-        fields = lora_link.pet_fields(sig, "228")
+        fields = lora_link.pet_fields(sig, "2283")
         fields.encode("ascii")
         self.assertLessEqual(len(fields), 200)                                   # ESP limit
-        self.assertLessEqual(len(f"CP2|PET|AABBCCDDEEFF|{fields},2"), 250)       # radio limit
+        self.assertLessEqual(len(f"CP2|PET|AABBCCDDEEFF|{fields},2,11111111"), 250)       # radio limit
         self.assertLess(len(f"LORA_PET {fields}"), 260)                          # UART line limit
         self.assertLessEqual(len(lora_link.diag_fields(sig)), 40)
 
@@ -230,7 +246,7 @@ class PiLoRa(unittest.IsolatedAsyncioTestCase):
         cp.esp.link_epoch += 1                  # too short a gap to see "no handshake"
         await asyncio.sleep(0.35)
         task.cancel()
-        self.assertEqual({x.split()[0] for x in self.sent}, {"VU_PALETTE", "MOOD", "STEALTH", "LEDLEVEL"})
+        self.assertEqual({x.split()[0] for x in self.sent}, {"VU_PALETTE", "MOOD", "STEALTH", "LEDLEVEL", "LEDAMBIENT"})
 
     async def test_usb_takes_over_when_the_uart_is_silent(self):
         cp = self.cp

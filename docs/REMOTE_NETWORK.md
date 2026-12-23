@@ -106,9 +106,10 @@ Fields are separated by `|`. IDs are the 12 hex digits of the chip's MAC address
 | `CP1\|QUERY\|remote` | remote → collar | Search and keep-alive |
 | `CP3\|CMD\|collar\|remote\|seq\|command\|mac` | remote → collar | Signed command, up to 4 tries |
 | `CP3\|ACK\|collar\|remote\|seq\|status\|mac` | collar → remote | `OK`, `NOBRAIN` or `DENIED` |
-| `CP2\|PET\|collar\|fields` | collar → all | Pet state, 21 comma-separated fields |
+| `CP2\|PET\|collar\|fields` | collar → all | Pet state, 22 comma-separated fields. The last one has a digit per numbered remote |
 | `CP2\|DIAG\|collar\|fields` | collar → all | Sensor values, sent when a remote asks |
 | `CP3\|POWER\|collar\|seq\|action\|except\|mac` | collar → all | Remotes `SHUTDOWN` or `REBOOT`, except the given ID (`-` = none). Sent twice |
+| `CP1\|BYE\|remote` | remote → collar | This remote is being switched off. Not signed: it only changes the display |
 | `CP1\|MASTER_LEAVING\|collar` | collar → all | The collar is going to sleep |
 | `CP1\|CMD\|remote\|command` | remote → collar | Old v4.6 command, open network only |
 
@@ -146,8 +147,25 @@ The source deliberately retains compile-time display/hardware options because no
 
 ## Remote numbers
 
-Each remote can show its own number on the main screen and, larger, on the shutdown screen. List the remote IDs in `remote/collarpet_remote/collarpet_secrets.h`, which Git ignores. The ID is the `node=` value in the boot log, and the position in the list is the number:
+Each remote can show its own number on the main screen and, larger, on the shutdown screen. List the remote IDs in `collarpet_secrets.h`, which Git ignores, in **both** sketch folders. The ID is the `node=` value in the boot log, and the position in the list is the number:
 
 ```cpp
 #define COLLARPET_REMOTE_IDS "AAAAAAAAAAAA", "BBBBBBBBBBBB"
 ```
+
+## Which remotes are there
+
+LoRa is always on, and every remote reports to the collar every 30 seconds. The collar tells all remotes the result, which the "Network" menu lists:
+
+| Menu | Meaning |
+|---|---|
+| here | Heard within the last 90 seconds |
+| LOST | Was here, then went silent: out of range, or its battery is empty |
+| switched off | Said goodbye before it was switched off |
+| not seen yet | Silent since the collar started |
+
+The main screen only shows lost ones, for example `LOST 2 4`. Bluetooth is not used for this. It reaches less far, so a remote missing there could still be perfectly fine.
+
+## Light sensor
+
+"LEDs Collar" → "Light sensor" sets how much the room light changes the brightness of the collar's strip: `Off` (fixed brightness), `Low`, `Normal` or `High`. The percentage above it still sets the overall level. The Orange Pi saves both. The command is `COLLAR_LED|AMBIENT|<OFF/LOW/NORMAL/HIGH>`, and the Pi passes it on as `LEDAMBIENT <mode>`.

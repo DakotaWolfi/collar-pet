@@ -170,6 +170,13 @@ void processPiCommand(String line, Stream *source) {
 
     reply("STATUS LEDLEVEL " + String(userLedPercent));
   }
+  else if (tok[0] == "LEDAMBIENT" && n >= 2) {
+    lastPiMessageMs = millis();
+    static const char *const names[] = {"OFF", "LOW", "NORMAL", "HIGH"};
+    for (uint8_t i = 0; i < 4; ++i)
+      if (tok[1] == names[i]) ambientMode = (AmbientMode)i;
+    reply(String("STATUS LEDAMBIENT ") + names[ambientMode]);
+  }
   else if (tok[0] == "POWERDOWN") {
     lastPiMessageMs = millis();
     controllerDeepSleep();

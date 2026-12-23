@@ -15,7 +15,7 @@
 #include <Wire.h>
 #include "collarpet_lora.h"
 
-static const char *REMOTE_VERSION = "5.2.0";
+static const char *REMOTE_VERSION = "5.3.0";
 
 #define ENABLE_NEOPIXELS 1
 #define ENABLE_LOCAL_BH1750 0
@@ -597,6 +597,7 @@ enum MenuPage : uint8_t {
     MENU_STEALTH,
     MENU_LED_LOCAL,
     MENU_LED_COLLAR,
+    MENU_LED_AMBIENT,
     MENU_FLASHBANG,
     MENU_FIND,
     MENU_PET,
@@ -649,6 +650,13 @@ bool terminalScreenLocked = false;
 bool shutdownGoodNight = false;
 char pendingMasterRequester[13] = {0};
 char pendingShutdownRequester[13] = {0};
+uint8_t ambientSetting = 2;       // index into AMBIENT_NAMES
+uint32_t ambientSelectionHoldUntilMs = 0;
+static const char *const AMBIENT_NAMES[] = {"OFF", "LOW", "NORMAL", "HIGH"};
+
+// From the collar, one digit per remote: 0 not seen yet, 1 here, 2 lost, 3 switched off.
+char remotePresence[9] = "";
+
 uint8_t vuModeSetting = 0;        // 0 Auto, 1 Always, 2 Off
 uint32_t vuSelectionHoldUntilMs = 0;  // ignore older mirrored values after a change here
 uint8_t vuSensitivitySetting = 1; // 0 Low, 1 Normal, 2 High
@@ -679,7 +687,8 @@ int menuItemCount(uint8_t page) {
         case MENU_ROOT: return 16;
         case MENU_STEALTH: return 2;
         case MENU_LED_LOCAL: return LED_LEVEL_COUNT;
-        case MENU_LED_COLLAR: return 7;
+        case MENU_LED_COLLAR: return 8;
+        case MENU_LED_AMBIENT: return 4;
         case MENU_FLASHBANG: return 2;
         case MENU_FIND: return 1;
         case MENU_PET: return 3;
@@ -694,7 +703,7 @@ int menuItemCount(uint8_t page) {
         case MENU_VU_MODE: return 3;
         case MENU_VU_SENS: return 3;
         case MENU_VU_PALETTE: return VU_PALETTE_COUNT;
-        case MENU_NETWORK: return 1;
+        case MENU_NETWORK: return 1 + (masterIsCollar ? strlen(remotePresence) : 0);
         case MENU_DISPLAY: return 5;
         case MENU_DIAGNOSTICS: return 4;
         case MENU_DIAG_OVERVIEW:
@@ -721,6 +730,7 @@ const char *menuTitle(uint8_t page) {
         case MENU_STEALTH: return "STEALTH";
         case MENU_LED_LOCAL: return "LED LOCAL";
         case MENU_LED_COLLAR: return "LEDS COLLAR";
+        case MENU_LED_AMBIENT: return "LIGHT SENSOR";
         case MENU_FLASHBANG: return "FLASHBANG";
         case MENU_FIND: return "FIND COLLAR";
         case MENU_PET: return "PET";
@@ -788,7 +798,13 @@ String menuItemText(uint8_t page, int index) {
             return String(LED_LEVELS[index]) + "%";
 
         case MENU_LED_COLLAR:
+            if (index == 7) return String("Light sensor: ") + AMBIENT_NAMES[ambientSetting];
             return String(collarLevels[index]) + "%";
+
+        case MENU_LED_AMBIENT: {
+            static const char *items[] = {"Off, fixed brightness", "Low", "Normal", "High, dark = dimmer"};
+            return String(items[index]);
+        }
 
         case MENU_FLASHBANG:
             return index == 0 ? "White strobe" : "Color strobe";
@@ -871,6 +887,12 @@ String menuItemText(uint8_t page, int index) {
         case MENU_VU_SENS: { static const char *items[] = {"Low", "Normal", "High"}; return String(items[index]); }
         case MENU_VU_PALETTE: return VU_PALETTES[index];
         case MENU_NETWORK:
+            if (index > 0) {
+                static const char *states[] = {"not seen yet", "here", "LOST", "switched off"};
+                String text = "Remote " + String(index) + ": ";
+                if (index == remoteNumber()) return text + "this one";
+                return text + states[constrain(remotePresence[index - 1] - '0', 0, 3)];
+            }
             if (masterIsCollar) return "Connected to collar";
             return remoteRole == ROLE_MASTER ? "I am master" : "Request master";
 
@@ -945,6 +967,11 @@ void preselectCurrent(uint8_t page) {
         }
 
         menuSelection = best;
+        return;
+    }
+
+    if (page == MENU_LED_AMBIENT) {
+        menuSelection = ambientSetting;
         return;
     }
 
@@ -1088,6 +1115,19 @@ void drawRemoteNumber(int x, int y, uint8_t size) {
     display.setTextColor(displayFg());
 }
 
+// Only what is wrong: "LOST 2 4" left of the own number.
+void drawMissingRemotes() {
+    if (!masterIsCollar) return;
+    String text;
+    for (int i = 0; remotePresence[i]; ++i) {
+        if (remotePresence[i] == '2' && i + 1 != remoteNumber()) text += " " + String(i + 1);
+    }
+    if (!text.length()) return;
+    text = "LOST" + text;
+    display.setCursor(230 - 6 * (int)text.length(), 5);
+    display.print(text);
+}
+
 void drawStatusBar() {
     const uint16_t fg = displayFg();
     const uint16_t bg = displayBg();
@@ -1150,6 +1190,7 @@ void drawStatusBar() {
     }
 
     drawRemoteNumber(247, 2, 1);
+    drawMissingRemotes();
     display.drawLine(0, 17, 247, 17, fg);
 }
 
@@ -1338,10 +1379,10 @@ void applyLoRaPetState(String payload) {
     lastPayload = payload;
     String oldTitle = state.songTitle;
 
-    // 19 fields from remotes (18 before v5.1.1), 21 from the collar.
-    String fields[21];
+    // 19 fields from remotes (18 before v5.1.1), 22 from the collar.
+    String fields[22];
     int count = 0, start = 0;
-    while (count < 21) {
+    while (count < 22) {
         int comma = payload.indexOf(',', start);
         if (comma < 0) { fields[count++] = payload.substring(start); break; }
         fields[count++] = payload.substring(start, comma);
@@ -1372,8 +1413,11 @@ void applyLoRaPetState(String payload) {
     if (count >= 19 && (int32_t)(collarLedSelectionHoldUntilMs - millis()) <= 0) {
         state.collarLedPercent = constrain(fields[18].toInt(), 0, 100);
     }
-    // Three digits: VU mode, sensitivity and theme. Empty while the Pi is away.
-    if (count >= 20 && fields[19].length() == 3 && (int32_t)(vuSelectionHoldUntilMs - millis()) <= 0) {
+    // Digits: VU mode, sensitivity, theme, light sensor. Empty while the Pi is away.
+    if (count >= 20 && fields[19].length() >= 4 && (int32_t)(ambientSelectionHoldUntilMs - millis()) <= 0) {
+        ambientSetting = constrain(fields[19][3] - '0', 0, 3);
+    }
+    if (count >= 20 && fields[19].length() >= 3 && (int32_t)(vuSelectionHoldUntilMs - millis()) <= 0) {
         vuModeSetting = constrain(fields[19][0] - '0', 0, 2);
         vuSensitivitySetting = constrain(fields[19][1] - '0', 0, 2);
         vuPaletteSetting = constrain(fields[19][2] - '0', 0, VU_PALETTE_COUNT - 1);
@@ -1383,6 +1427,7 @@ void applyLoRaPetState(String payload) {
         if (light == 0) autoDisplayInverted = true;
         else if (light == 2) autoDisplayInverted = false;
     }
+    if (count >= 22) fields[21].substring(0, sizeof(remotePresence) - 1).toCharArray(remotePresence, sizeof(remotePresence));
     if (masterIsCollar && state.songTitle[0] && oldTitle != state.songTitle) {
         announceSong(state.songArtist, state.songTitle);
     }
@@ -1528,6 +1573,7 @@ void showLocalPowerScreen(PowerScreenMode mode, bool goodNight = false) {
 
 void shutdownLocalRemote() {
     if (remoteRole == ROLE_MASTER && loraOK) loraSend("CP1|MASTER_LEAVING|" + String(remoteId));
+    else if (masterIsCollar) loraSend("CP1|BYE|" + String(remoteId));  // off, not lost
     showLocalPowerScreen(POWER_SCREEN_SHUTDOWN, true);
     hapticDouble(); scheduleDeepSleep(900);
 }
@@ -2219,8 +2265,10 @@ void drawMenuScreen() {
 
         if (menuPage == MENU_LED_COLLAR) {
             static const int collarLevels[] = {10, 20, 30, 45, 60, 80, 100};
-            if (collarLevels[i] == state.collarLedPercent) display.print(" *");
+            if (i < 7 && collarLevels[i] == state.collarLedPercent) display.print(" *");
         }
+
+        if (menuPage == MENU_LED_AMBIENT && i == ambientSetting) display.print(" *");
 
         if ((menuPage == MENU_VU_MODE && i == vuModeSetting) ||
             (menuPage == MENU_VU_SENS && i == vuSensitivitySetting) ||
@@ -2542,6 +2590,10 @@ void parseCommand(String value) {
 
     if (value.startsWith("L|")) {
         int mirrored = constrain(value.substring(2).toInt(), 0, 100);
+        int sep = value.indexOf('|', 2);  // L|<percent>|<light sensor>
+        if (sep > 0 && (int32_t)(ambientSelectionHoldUntilMs - millis()) <= 0) {
+            ambientSetting = constrain(value.substring(sep + 1).toInt(), 0, 3);
+        }
 
         if ((int32_t)(collarLedSelectionHoldUntilMs - millis()) <= 0 ||
             mirrored == state.collarLedPercent) {
@@ -2778,10 +2830,18 @@ void menuSelect() {
             break;
 
         case MENU_LED_COLLAR:
+            if (menuSelection == 7) { enterMenu(MENU_LED_AMBIENT); break; }
             state.collarLedPercent = collarLevels[menuSelection];
             collarLedSelectionHoldUntilMs = millis() + 2500;
             notifyPiCommand(String("COLLAR_LED|") + state.collarLedPercent);
             queueRedraw();
+            break;
+
+        case MENU_LED_AMBIENT:
+            ambientSetting = menuSelection;
+            ambientSelectionHoldUntilMs = millis() + 2500;
+            notifyPiCommand(String("COLLAR_LED|AMBIENT|") + AMBIENT_NAMES[ambientSetting]);
+            hapticClick(); queueRedraw();
             break;
 
         case MENU_FLASHBANG:

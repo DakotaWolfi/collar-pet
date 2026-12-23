@@ -57,7 +57,12 @@ class NeuralPetMind:
         self.model_path = str(model_path)
         self.history = max(4, int(history))
         self.frames = deque(maxlen=self.history)
-        self.session = ort.InferenceSession(self.model_path, providers=["CPUExecutionProvider"])
+        # The model is tiny. With the default thread pool the helpers wait in a busy
+        # loop between two calls, which kept more than a whole CPU core occupied.
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        self.session = ort.InferenceSession(self.model_path, options, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
         shape = self.session.get_inputs()[0].shape

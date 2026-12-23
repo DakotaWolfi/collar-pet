@@ -93,7 +93,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.7.1-lora"
+VERSION = "9.8.0-lora"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -1485,6 +1485,9 @@ STEALTH = False
 # normal configured brightness; lower values scale that ceiling down.
 # Persist it so a Pi/runtime restart does not jump back to 100%.
 COLLAR_LED_PERCENT = 100
+# How much the light sensor changes the collar strip. OFF = fixed brightness.
+LED_AMBIENT_MODES = ("OFF", "LOW", "NORMAL", "HIGH")
+LED_AMBIENT = "NORMAL"
 VU_MODE = "AUTO"
 VU_SENS = "NORMAL"
 # Same order as in the collar and remote firmware: the remotes get the index.
@@ -1507,12 +1510,13 @@ def audio_matcher_active():
     return bool(audio.music)
 
 def load_runtime_settings():
-    global COLLAR_LED_PERCENT, VU_MODE, VU_SENS, VU_PALETTE, AUDIO_MATCHER_MODE
+    global COLLAR_LED_PERCENT, LED_AMBIENT, VU_MODE, VU_SENS, VU_PALETTE, AUDIO_MATCHER_MODE
     try:
         data = json.loads(SETTINGS_FILE.read_text())
         if data.get("vu_mode") in ("AUTO","ALWAYS","OFF"):VU_MODE=data["vu_mode"]
         if data.get("vu_sens") in ("LOW","NORMAL","HIGH"):VU_SENS=data["vu_sens"]
         if data.get("vu_palette") in VU_PALETTES:VU_PALETTE=data["vu_palette"]
+        if data.get("led_ambient") in LED_AMBIENT_MODES:LED_AMBIENT=data["led_ambient"]
         if data.get("audio_matcher_mode") in ("AUTO","ON","OFF"):
             AUDIO_MATCHER_MODE=data["audio_matcher_mode"]
         COLLAR_LED_PERCENT = max(0, min(100, int(data.get("collar_led_percent", COLLAR_LED_PERCENT))))
@@ -1526,6 +1530,7 @@ def save_runtime_settings():
         tmp.write_text(json.dumps({
             "version": 1,
             "collar_led_percent": int(COLLAR_LED_PERCENT),
+            "led_ambient": LED_AMBIENT,
             "vu_mode":VU_MODE,"vu_sens":VU_SENS,"vu_palette":VU_PALETTE,
             "audio_matcher_mode":AUDIO_MATCHER_MODE,
             "saved": datetime.now().isoformat(timespec="seconds"),
@@ -1545,7 +1550,7 @@ esp_tx_wakeup = asyncio.Event()
 
 # High-rate/latest-state commands are coalesced so stale VU frames cannot
 # build a backlog in front of control traffic.
-ESP_COALESCE_PREFIXES = ("VU ", "MOOD ", "LEDLEVEL ", "LORA_PET ", "LORA_DIAG ")
+ESP_COALESCE_PREFIXES = ("VU ", "MOOD ", "LEDLEVEL ", "LEDAMBIENT ", "LORA_PET ", "LORA_DIAG ")
 
 
 # ---------------------------------------------------------------------------
@@ -2688,7 +2693,7 @@ async def remote_send_state(client, sig):
     await remote_write(client, f"R|{ble_count}|{ef_count}")
     await remote_write(client, f"P|{bpm}|{1 if pulse_valid else 0}")
     await remote_write(client, f"T|{temp_tenths}|{pressure}")
-    await remote_write(client, f"L|{collar_led_percent}")
+    await remote_write(client, f"L|{collar_led_percent}|{LED_AMBIENT_MODES.index(LED_AMBIENT)}")
     await remote_write(
         client,
         f"E|{lux}|{1 if esp_ok else 0}|{1 if gps_fix else 0}|{1 if stealth else 0}",
@@ -2961,7 +2966,7 @@ async def remote_rescue_wifi():
 
 def remote_command_handler(sender, data):
     """Handle menu/remote-control notifications from the Heltec."""
-    global STEALTH, COLLAR_LED_PERCENT, GEAR_MAIN_ENABLED, TAIL_ENABLED, VU_MODE, VU_SENS, VU_PALETTE, AUDIO_MATCHER_MODE
+    global STEALTH, COLLAR_LED_PERCENT, LED_AMBIENT, GEAR_MAIN_ENABLED, TAIL_ENABLED, VU_MODE, VU_SENS, VU_PALETTE, AUDIO_MATCHER_MODE
 
     try:
         command = bytes(data).decode("utf-8", errors="ignore").strip()
@@ -3011,6 +3016,15 @@ def remote_command_handler(sender, data):
             print(f"[REMOTE CMD] stealth -> {STEALTH}")
             log_event("remote_command", command="stealth", value=STEALTH)
 
+        return
+
+    if len(parts) == 3 and parts[:2] == ["COLLAR_LED", "AMBIENT"]:
+        requested = parts[2].upper()
+        if requested in LED_AMBIENT_MODES:
+            LED_AMBIENT = requested
+            save_runtime_settings()  # esp_state_task sends it
+            print(f"[REMOTE CMD] light sensor -> {LED_AMBIENT}")
+            log_event("remote_command", command="led_ambient", value=LED_AMBIENT)
         return
 
     if len(parts) >= 2 and parts[0] == "COLLAR_LED":
@@ -3168,7 +3182,7 @@ def remote_uses_ble() -> bool:
 
 def vu_indexes() -> str:
     return (f"{VU_MODES.index(VU_MODE)}{VU_SENSITIVITIES.index(VU_SENS)}"
-            f"{VU_PALETTES.index(VU_PALETTE)}")
+            f"{VU_PALETTES.index(VU_PALETTE)}{LED_AMBIENT_MODES.index(LED_AMBIENT)}")
 
 
 async def lora_state_task():
@@ -3709,12 +3723,13 @@ async def esp_state_task():
     last_stealth = None
     last_led_percent = None
     last_palette = None
+    last_ambient = None
     epoch = None
 
     while not stop_event.is_set():
         if epoch != esp.link_epoch:
             epoch = esp.link_epoch
-            last_mood = last_stealth = last_led_percent = last_palette = None
+            last_mood = last_stealth = last_led_percent = last_palette = last_ambient = None
         if not esp.handshake:
             await asyncio.sleep(0.25)
             continue
@@ -3734,6 +3749,10 @@ async def esp_state_task():
         if COLLAR_LED_PERCENT != last_led_percent:
             await esp_send(f"LEDLEVEL {COLLAR_LED_PERCENT}")
             last_led_percent = COLLAR_LED_PERCENT
+
+        if LED_AMBIENT != last_ambient:
+            await esp_send(f"LEDAMBIENT {LED_AMBIENT}")
+            last_ambient = LED_AMBIENT
 
         await asyncio.sleep(0.25)
 
@@ -5322,7 +5341,7 @@ async def rgb_collar_task():
         except asyncio.CancelledError:raise
         except Exception as exc:
             now=time.monotonic()
-            if now-last_warn>=15.0:LOGGER.warning("[RGBCOLLAR] unavailable: %s: %r",type(exc).__name__,exc);last_warn=now
+            if now-last_warn>=600.0 or not last_warn:LOGGER.warning("[RGBCOLLAR] unavailable: %s: %r",type(exc).__name__,exc);last_warn=now
             if panel is not None:
                 try:await panel.disconnect()
                 except Exception:pass

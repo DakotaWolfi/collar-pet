@@ -68,14 +68,36 @@ uint32_t colorForDevice(const RFDevice &d) {
   return pixels.Color(170, 35, 220);
 }
 
+// The light sensor's value, slowed down: a stage light or a hand over the sensor
+// must not make the strip jump. Unknown light counts as an ordinary room.
+float smoothedLux() {
+  static float logLux = NAN;
+  static uint32_t lastMs = 0;
+  uint32_t now = millis();
+  float target = log10f(isnan(lightLux) ? 200.0f : max(lightLux, 0.5f));
+  if (isnan(logLux)) logLux = target;
+  else logLux += (target - logLux) * (1.0f - expf(-(float)(now - lastMs) / AMBIENT_SMOOTH_MS));
+  lastMs = now;
+  return powf(10.0f, logLux);
+}
+
+// 0.06 in the dark up to 0.75 in bright light, without steps in between.
+float ambientCurve(float lux) {
+  static const float points[][2] = {{1, 0.06f}, {5, 0.10f}, {30, 0.22f}, {200, 0.45f}, {1000, AMBIENT_FULL}};
+  static constexpr int COUNT = sizeof(points) / sizeof(points[0]);
+  if (lux <= points[0][0]) return points[0][1];
+  for (int i = 1; i < COUNT; ++i) {
+    if (lux > points[i][0]) continue;
+    float f = log10f(lux / points[i - 1][0]) / log10f(points[i][0] / points[i - 1][0]);
+    return points[i - 1][1] + f * (points[i][1] - points[i - 1][1]);
+  }
+  return AMBIENT_FULL;
+}
+
 float ambientScale() {
-  float ambient;
-  if (isnan(lightLux)) ambient = 0.45f;
-  else if (lightLux < 2) ambient = 0.06f;
-  else if (lightLux < 10) ambient = 0.10f;
-  else if (lightLux < 80) ambient = 0.22f;
-  else if (lightLux < 500) ambient = 0.45f;
-  else ambient = 0.75f;
+  // The strength bends the curve: OFF ignores the room, HIGH dims more in the dark.
+  static const float strength[] = {0.0f, 0.5f, 1.0f, 1.5f};
+  float ambient = AMBIENT_FULL * powf(ambientCurve(smoothedLux()) / AMBIENT_FULL, strength[ambientMode]);
 
   // User brightness is part of the rendered light level, not a second
   // NeoPixel post-scaler. This keeps ambient-light control effective.

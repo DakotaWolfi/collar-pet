@@ -42,6 +42,7 @@
     VU <level0-255> <peak0-255> <music_conf0-100>
     VU_OFF
     VU_PALETTE AUTO|CLASSIC|OCEAN|SUNSET|PLASMA|MONO|FIRE|ICE|RAINBOW
+    LEDAMBIENT OFF|LOW|NORMAL|HIGH     light sensor strength
     LORA_PET <CP2|PET fields>
     LORA_DIAG <version>,<BLE density>,<EF devices>
     LORA_REMOTES SHUTDOWN|REBOOT
@@ -167,7 +168,7 @@ static constexpr uint32_t GPS_BAUD = 9600;
 static constexpr uint32_t PI_BAUD = 115200;
 
 // One source of truth for every banner/READY/HELLO packet.
-static constexpr const char *FIRMWARE_VERSION = "2.7";
+static constexpr const char *FIRMWARE_VERSION = "2.8";
 static constexpr const char *FIRMWARE_NAME = "CollarPet ESP32-S3 Controller";
 
 static constexpr uint8_t ADDR_DRV2605 = 0x5A;
@@ -203,6 +204,12 @@ enum VUPalette : uint8_t {
 VUPalette vuPalette = VU_PALETTE_AUTO;
 
 int userLedPercent = 100;
+
+// How much the light sensor changes the brightness of the strip (LEDAMBIENT).
+enum AmbientMode : uint8_t { AMBIENT_OFF, AMBIENT_LOW, AMBIENT_NORMAL, AMBIENT_HIGH };
+AmbientMode ambientMode = AMBIENT_NORMAL;
+static constexpr float AMBIENT_FULL = 0.75f;         // scale in bright light, and always with OFF
+static constexpr float AMBIENT_SMOOTH_MS = 1500.0f;
 
 enum FlashbangMode : uint8_t {
   FLASHBANG_NONE = 0,

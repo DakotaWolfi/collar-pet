@@ -54,7 +54,7 @@ current-song hold threshold: 40 votes
 
 A new identity must clear the stronger threshold. Once a song is already locked, the lower hold threshold helps it survive quiet passages or short weak sections without flickering away.
 
-The thresholds are configurable with `COLLARPET_SONG_ACQUIRE_VOTES` and `COLLARPET_SONG_HOLD_VOTES`.
+The thresholds are configurable with `COLLARPET_SONG_ACQUIRE_VOTES` and `COLLARPET_SONG_HOLD_VOTES`. Do not set them much lower: with 8 votes, ratio 1.5 and gap 3, which an old systemd override used, 7 of 16 simulated unknown songs were announced as a wrong title. With the defaults it was none.
 
 ## How much of the library is searched
 

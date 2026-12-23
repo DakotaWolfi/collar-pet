@@ -45,7 +45,7 @@ def pet_fields(sig, vu=""):
         clean(mood, 16), str(confidence), clean(activity, 18), clean(reason, 22),
         str(int(stealth)), "1", str(battery), str(int(song_confidence)),
         *(str(int(flag)) for flag in flags),
-        clean(artist, 20), clean(title, 20), str(int(led)), clean(vu, 3),
+        clean(artist, 20), clean(title, 20), str(int(led)), clean(vu, 4),
     ])
 
 
