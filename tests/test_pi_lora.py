@@ -195,6 +195,10 @@ class PiLoRa(unittest.IsolatedAsyncioTestCase):
             await cp.esp_send(f"LORA_PET {i}")
         self.assertEqual(cp._esp_next_tx_line(), ("LORA_PET 4", False))
         self.assertEqual(cp._esp_next_tx_line(), (None, False))
+        lines = [prefix + "1" for prefix in cp.ESP_COALESCE_PREFIXES]
+        for line in lines:
+            await cp.esp_send(line)
+        self.assertEqual([cp._esp_next_tx_line()[0] for _ in lines], lines)   # each one really leaves
 
     async def test_vu_themes_match_in_all_three_programs(self):
         root = PI.parent

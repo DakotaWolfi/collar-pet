@@ -93,7 +93,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.8.0-lora"
+VERSION = "9.8.1-lora"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -1550,7 +1550,7 @@ esp_tx_wakeup = asyncio.Event()
 
 # High-rate/latest-state commands are coalesced so stale VU frames cannot
 # build a backlog in front of control traffic.
-ESP_COALESCE_PREFIXES = ("VU ", "MOOD ", "LEDLEVEL ", "LEDAMBIENT ", "LORA_PET ", "LORA_DIAG ")
+ESP_COALESCE_PREFIXES = ("MOOD ", "LEDLEVEL ", "LEDAMBIENT ", "VU ", "LORA_PET ", "LORA_DIAG ")  # in sending order
 
 
 # ---------------------------------------------------------------------------
@@ -3554,8 +3554,8 @@ def _esp_next_tx_line():
 
     # Fixed order keeps behavior deterministic. Only the newest value of each
     # coalesced state is retained.
-    for key in ("MOOD", "LEDLEVEL", "VU", "LORA_PET", "LORA_DIAG"):
-        line = esp_tx_latest.pop(key, None)
+    for prefix in ESP_COALESCE_PREFIXES:
+        line = esp_tx_latest.pop(prefix.strip(), None)
         if line is not None:
             return line, False
     return None, False

@@ -168,7 +168,7 @@ static constexpr uint32_t GPS_BAUD = 9600;
 static constexpr uint32_t PI_BAUD = 115200;
 
 // One source of truth for every banner/READY/HELLO packet.
-static constexpr const char *FIRMWARE_VERSION = "2.8";
+static constexpr const char *FIRMWARE_VERSION = "2.8.1";
 static constexpr const char *FIRMWARE_NAME = "CollarPet ESP32-S3 Controller";
 
 static constexpr uint8_t ADDR_DRV2605 = 0x5A;

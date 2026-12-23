@@ -483,6 +483,9 @@ void loraReceive() {
     loraSawRemote(packet + 14, rssi);
     loraBeaconDue = true;  // stop the election, the collar is master
   } else if (cplora::startsWith(packet, "CP1|MASTER|") && !cplora::isCollarBeacon(packet)) {
+    const char *p = packet + 11;
+    char from[cplora::ID_SIZE];
+    if (cplora::nextField(p, from, sizeof(from))) loraSawRemote(from, rssi);
     loraBeaconDue = true;  // a remote believes it is master: tell it to yield
   }
 }
