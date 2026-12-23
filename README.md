@@ -18,12 +18,12 @@ It started as a wearable pet-computer experiment and has grown into a platform f
 - **ESP32-S3** coprocessor for real-time hardware tasks
 - E-paper UI for pet state, events, status, and song recognition
 - PT35 pocket terminal dashboard, controls, diagnostics, and PetMind training
-- Heltec Vision Master E213 LoRa remotes
+- Heltec Vision Master E213 LoRa remotes that connect directly to the collar's own HT-RA62 LoRa radio
 - Tail Company tail integration over BLE
 - EarGear integration over BLE
 - Song recognition and known-song reactions
 - RGB lighting and haptic feedback
-- Environmental, motion, GPS, and other sensor integration
+- Environmental, motion, and other sensor integration (GPS supported in code, not currently fitted)
 - Phone-friendly BLE ownership: CollarPet can connect when needed and release gear again when idle
 - Experimental direct-servo active mode for more dynamic tail and ear behaviour
 - PetMind real-world training / labelled event recording workflow
@@ -69,7 +69,7 @@ The PetMind training interface allows real-world events to be labelled and recor
                                |
              +-----------------+------------------+
              |        |        |        |         |
-           LEDs     haptic    IMU      GPS      sensors
+           LEDs     haptic    IMU      LoRa     sensors
 
         LoRa remotes <------ CollarPet ------> BLE gear
                                       |          tail / ears
@@ -80,7 +80,7 @@ The PetMind training interface allows real-world events to be labelled and recor
 
 The Orange Pi handles higher-level behaviour, UI, song recognition, networking, BLE gear integration, and PetMind-related processing.
 
-The ESP32-S3 handles real-time hardware jobs such as LEDs, haptics, and sensor preprocessing.
+The ESP32-S3 handles real-time hardware jobs such as LEDs, haptics, sensor preprocessing, and the LoRa link to the remotes.
 
 ## Remote controls
 
@@ -154,6 +154,8 @@ esp32/              ESP32-S3 coprocessor firmware
 pt35/               PT35 integration, keyboard firmware, dashboard and training tools
 PCB/                Schematics and EasyEDA source files
 tools/fan/          Experimental wearable-oriented fan controller
+tools/make_lora_key.py  Creates the private LoRa key for collar and remotes
+tests/              Tests that run without hardware
 docs/               Project documentation and images
 artifacts/          Preserved handoff / integration bundles
 ```

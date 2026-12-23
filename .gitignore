@@ -26,3 +26,6 @@ pt35/keyboard/**/backup_orinigal_firmware/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# LoRa network key (never commit the real one)
+collarpet_secrets.h

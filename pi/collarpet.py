@@ -67,6 +67,7 @@ if COLLARPET_SHARED_BLE:
 else:
     from bleak import BleakScanner, BleakClient
 import serial
+import lora_link
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 try:
@@ -315,13 +316,19 @@ REMOTE_RECONNECT_DELAY = 2.0
 REMOTE_MIN_SEND_INTERVAL = 2.0
 REMOTE_FORCE_SEND_INTERVAL = 15.0
 REMOTE_DISCOVERY_TIMEOUT = 12.0
+# auto: use the collar's own LoRa node when the ESP reports a working radio and
+#       fall back to a BLE bridge remote otherwise.
+# lora: never connect to a remote over BLE.   ble: always bridge over BLE.
+REMOTE_TRANSPORT = os.environ.get("COLLARPET_REMOTE_TRANSPORT", "auto").strip().lower()
 
 
 sys.path.insert(0, str(BRAIN_DIR))
 try:
     from petmind_nn_v0_1 import NeuralPetMind
+    BRAIN_IMPORT_ERROR = None
 except Exception as _brain_import_error:
     NeuralPetMind = None
+    BRAIN_IMPORT_ERROR = _brain_import_error  # Python drops the name above after this block
 
 
 
@@ -1396,6 +1403,7 @@ audio = AudioState(device=AUDIO_DEVICE)
 neural = NeuralState()
 remote = RemoteMirrorState()
 remote_ble_device = None
+lora = lora_link.LoRaState()
 neural_brain = None
 
 if NeuralPetMind is not None and NEURAL_MODEL_FILE.exists():
@@ -1409,7 +1417,7 @@ if NeuralPetMind is not None and NEURAL_MODEL_FILE.exists():
 else:
     neural.last_error = (
         f"model missing: {NEURAL_MODEL_FILE}" if NeuralPetMind is not None
-        else f"brain import failed: {_brain_import_error}"
+        else f"brain import failed: {BRAIN_IMPORT_ERROR}"
     )
     LOGGER.warning("Neural PetMind unavailable: %s", neural.last_error)
 
@@ -1465,7 +1473,7 @@ esp_tx_wakeup = asyncio.Event()
 
 # High-rate/latest-state commands are coalesced so stale VU frames cannot
 # build a backlog in front of control traffic.
-ESP_COALESCE_PREFIXES = ("VU ", "MOOD ", "LEDLEVEL ")
+ESP_COALESCE_PREFIXES = ("VU ", "MOOD ", "LEDLEVEL ", "LORA_PET ", "LORA_DIAG ")
 
 
 # ---------------------------------------------------------------------------
@@ -1519,10 +1527,12 @@ def proximity_from_rssi(rssi: float) -> str:
 
 
 def safe_float(s: str, default=None):
+    """Finite float or the default. The ESP prints "nan" for absent sensors."""
     try:
-        return float(s)
+        value = float(s)
     except Exception:
         return default
+    return value if math.isfinite(value) else default
 
 
 def safe_int(s: str, default=0):
@@ -2908,6 +2918,8 @@ def remote_command_handler(sender, data):
             if VU_MODE=="OFF":asyncio.create_task(esp_send("VU_OFF"))
         elif parts[1]=="SENS" and parts[2] in ("LOW","NORMAL","HIGH"):
             VU_SENS=parts[2];save_runtime_settings()
+        elif parts[1]=="PALETTE" and parts[2] in ("AUTO","CLASSIC","OCEAN","SUNSET","PLASMA","MONO"):
+            asyncio.create_task(esp_send(f"VU_PALETTE {parts[2]}"))
         return
 
     if len(parts) >= 2 and parts[0] == "STEALTH":
@@ -3047,6 +3059,13 @@ def remote_command_handler(sender, data):
             asyncio.create_task(remote_power_action(action))
         return
 
+    if len(parts) >= 2 and parts[0] == "REMOTES":  # PT35 only, the ESP handles it for remotes
+        action = parts[1].upper()
+        if action in ("SHUTDOWN", "REBOOT"):
+            asyncio.create_task(esp_send(f"LORA_REMOTES {action}"))
+            log_event("remote_command", command="remotes", value=action.lower())
+        return
+
     if len(parts) >= 3 and parts[0] == "BUTTON":
         log_event("remote_button", button=parts[1], action=parts[2])
         return
@@ -3054,10 +3073,53 @@ def remote_command_handler(sender, data):
     LOGGER.info("unknown remote command: %s", command)
 
 
+def remote_uses_ble() -> bool:
+    if REMOTE_TRANSPORT == "ble":
+        return True
+    if REMOTE_TRANSPORT == "lora":
+        return False
+    return not (esp.handshake and lora.radio_alive())
+
+
+async def lora_state_task():
+    """Hand the pet state to the ESP, which owns the LoRa radio and its timing."""
+    last_pet = last_diag = None
+    while not stop_event.is_set():
+        if not esp.handshake:
+            last_pet = last_diag = None
+        elif REMOTE_TRANSPORT != "ble":
+            sig = remote_payload_signature()
+            pet = lora_link.pet_fields(sig)
+            diag = lora_link.diag_fields(sig)
+            if pet != last_pet:
+                await esp_send(f"LORA_PET {pet}")
+                last_pet = pet
+            if diag != last_diag:
+                await esp_send(f"LORA_DIAG {diag}")
+                last_diag = diag
+        await asyncio.sleep(1.0)
+
+
+def handle_lora_command(line: str):
+    parsed = lora_link.parse_command(line)
+    if parsed is None:
+        LOGGER.warning("rejected LoRa command: %r", line[:100])
+        return
+    sender, rssi, command = parsed
+    lora.last_command = time.monotonic()
+    log_event("lora_command", remote=sender, rssi=rssi, command=command)
+    remote_command_handler(f"lora:{sender}", command.encode("ascii"))
+
+
 async def remote_mirror_task():
     global remote_ble_device
 
     while not stop_event.is_set():
+        if not remote_uses_ble():
+            remote.connected = False
+            await asyncio.sleep(0.5)
+            continue
+
         device = remote_ble_device
         now = time.monotonic()
 
@@ -3116,7 +3178,7 @@ async def remote_mirror_task():
                 await remote_write(client, "A|1")
                 await remote_write(client, "C")
 
-                while client.is_connected and not stop_event.is_set():
+                while client.is_connected and not stop_event.is_set() and remote_uses_ble():
                     sig = remote_payload_signature()
                     now = time.monotonic()
                     changed = sig != remote.last_payload
@@ -3204,7 +3266,9 @@ def parse_esp_line(line: str):
             volts=float(p[1]);percent=int(p[2]);present=int(p[3]);valid=int(p[4])
             if not (0.0<=volts<=12.0 and -1<=percent<=100 and present in (0,1) and valid in (0,1)):return
             if valid and present and percent<0:return
-            if not present and (percent!=-1 or volts!=0.0):return
+            # Without a pack the ADC still reads something. That is no reason to
+            # drop the line: the display should say "BAT NA".
+            if not present:volts,percent=0.0,-1
             esp.battery_voltage=volts;esp.battery_percent=percent;esp.battery_present=bool(present);esp.battery_valid=bool(valid);esp.battery_last_update=now
             print(f"[ESP BAT] volts={volts:.3f} percent={percent} present={present} valid={valid}")
             return
@@ -3273,6 +3337,15 @@ def parse_esp_line(line: str):
             g.hdop = safe_float(p[6])
             g.altitude_m = safe_float(p[7])
             g.last_update = now
+            return
+
+        if p[0] == "LORA_CMD":
+            handle_lora_command(line)
+            return
+
+        if p[0] == "LORA_STATUS":
+            if lora.update(p):
+                print(f"[LORA] {lora.describe()}")
             return
 
         if p[0] == "STATUS" and len(p) >= 3:
@@ -3349,7 +3422,7 @@ def _esp_next_tx_line():
 
     # Fixed order keeps behavior deterministic. Only the newest value of each
     # coalesced state is retained.
-    for key in ("MOOD", "LEDLEVEL", "VU"):
+    for key in ("MOOD", "LEDLEVEL", "VU", "LORA_PET", "LORA_DIAG"):
         line = esp_tx_latest.pop(key, None)
         if line is not None:
             return line, False
@@ -4098,7 +4171,7 @@ def build_screen():
     # Top status bar: compact system information only.
     # ------------------------------------------------------------------
     draw.text((4, 3), datetime.now().strftime("%H:%M"), font=FONT, fill=0)
-    draw.text((42, 3), "M" if remote.connected else "-", font=FONT, fill=0)
+    draw.text((42, 3), "M" if remote.connected else "L" if lora.remotes_online() else "-", font=FONT, fill=0)
     tail_battery=gear_battery_value(gear_manager);ears_battery=gear_battery_value(ear_manager)
     draw.text((64, 3), "T:"+(str(tail_battery)+"%" if tail_battery is not None else "--"), font=FONT, fill=0)
     draw.text((128, 3), "E:"+(str(ears_battery)+"%" if ears_battery is not None else "--"), font=FONT, fill=0)
@@ -4348,6 +4421,7 @@ def display_signatures():
         STEALTH,
         esp.connected,
         remote.connected,
+        bool(lora.remotes_online()),
         bool(_song_announce_title and time.monotonic() < _song_announce_until),
         _song_announce_artist if time.monotonic() < _song_announce_until else "",
         _song_announce_title if time.monotonic() < _song_announce_until else "",
@@ -4500,6 +4574,7 @@ def write_status_snapshot():
             "last_seen_age_s": None if not remote.last_seen else round(time.monotonic() - remote.last_seen, 1),
             "error": remote.error or None,
         },
+        "lora": lora.snapshot(),
         "environment": {
             "lux": esp.light_lux,
             "temperature_c": esp.temp_c,
@@ -4633,6 +4708,7 @@ async def console_task():
             f"rssi={remote.rssi if remote.discovered else '?'} age={remote_age_text} "
             f"error={remote.error or '-'}"
         )
+        print(f"LORA {lora.describe()}")
 
         pong_age = (
             time.monotonic() - esp.last_pong
@@ -4710,12 +4786,33 @@ def request_stop():
 
 
 # COLLARPET_PT35_MENU_V1
+def add_remote_power_items(menu_class):
+    """The installed PT35 menu predates the collar's radio. Add the remotes to it."""
+    original = menu_class.entries
+
+    def entries(self):
+        items = original(self)
+        if not any(item["id"].startswith("remotes.") for item in items):
+            for action in ("REBOOT", "SHUTDOWN"):
+                items.append(dict(
+                    id=f"remotes.{action.lower()}", label=f"{action.title()} all remotes",
+                    group="Power", type="action", command=f"REMOTES|{action}",
+                    enabled=lora.radio_alive(),
+                    confirm=f"{action.title()} all LoRa remotes? The collar stays on.",
+                ))
+        return items
+
+    menu_class.entries = entries
+
+
 async def pt35_menu_task():
     # A menu failure must never take down the pet's main tasks.
     import runpy
     while not stop_event.is_set():
         try:
             module = runpy.run_path('/usr/local/lib/collarpet-menu/runtime_menu.py')
+            if 'Menu' in module:
+                add_remote_power_items(module['Menu'])
             await module['serve'](globals())
             return
         except asyncio.CancelledError:
@@ -4804,6 +4901,7 @@ async def main():
         asyncio.create_task(audio_task(), name="audio"),
         asyncio.create_task(song_match_task(), name="song-match"),
         asyncio.create_task(remote_mirror_task(), name="remote-mirror"),
+        asyncio.create_task(lora_state_task(), name="lora-state"),
         asyncio.create_task(pt35_menu_task(), name="pt35-menu"),
         asyncio.create_task(gear_manager.run(), name="tail-gear"),
         asyncio.create_task(ear_manager.run(), name="ear-gear"),

@@ -1,16 +1,129 @@
 # Remote network
 
-CollarPet uses Heltec Vision Master E213 e-paper boards as handheld remotes. They communicate using LoRa.
+CollarPet uses Heltec Vision Master E213 e-paper boards as handheld remotes. The collar has its own LoRa radio, an HT-RA62 module on the ESP32-S3, so every remote talks to the collar directly.
 
-The current firmware is in `remote/collarpet_remote.ino`.
+```text
+remote 1 <--+
+remote 2 <--+-- LoRa --> HT-RA62 / ESP32-S3 <-- UART --> Orange Pi
+remote 3 <--+
+```
+
+No remote has to act as a Bluetooth bridge. This also leaves the Orange Pi's Bluetooth adapter free for scanning and for tail/ear gear.
+
+| Part | Code |
+|---|---|
+| Collar radio node | `esp32/collarpet_esp32/B5_LoRa.ino` |
+| Protocol shared by collar and remotes | `collarpet_lora.h` (one identical copy in each sketch folder) |
+| Orange Pi side | `pi/lora_link.py`, `pi/collarpet.py` |
+| Remote firmware | `remote/collarpet_remote/collarpet_remote.ino` |
+
+Wiring: [ESP32-S3 coprocessor](ESP32_COPROCESSOR.md#ht-ra62-lora-module).
 
 ## Roles
 
-The firmware supports undecided, master and node roles. A master coordinates the small remote network; nodes learn the master and report their presence.
+The collar is the permanent master. A remote that hears the collar's beacon connects to it and gives up any master role of its own, unless it is currently serving as a Bluetooth bridge.
 
-## Current radio configuration
+If no collar radio is heard, the older behaviour still works: the remotes elect a master among themselves, and that remote bridges to the Orange Pi over Bluetooth.
 
-The prototype firmware currently centralises an EU868-oriented configuration around 869.525 MHz, 125 kHz bandwidth, spreading factor 8, coding rate 7 and 14 dBm transmit power. These are prototype settings, not a permanent radio specification.
+## Who controls what
+
+The collar has no buttons, so being master is only a technical role for it. **Every connected remote has the full menu**, including everything that used to be reserved for the master remote. There is no master remote to choose, and it does not matter which remote is closest.
+
+| Power action | From a remote | From the PT35 |
+|---|---|---|
+| Shut down everything | "Shutdown all" (needs a private key) | "Shutdown collar" |
+| Reboot | "Reboot all": Orange Pi and all remotes (needs a private key) | "Reboot collar": Orange Pi only |
+| All other remotes, collar stays on | "Shutdown / Reboot other remotes" | "Shutdown / Reboot all remotes" |
+| Only this remote | "Shutdown / Reboot this remote" | - |
+
+Every power action asks for confirmation on the device where you start it. The PT35 talks to the Orange Pi over the network, not over LoRa, so it does not need a LoRa key or a remote. Its two remote actions appear by themselves in the installed PT35 menu once the new `collarpet.py` runs.
+
+When the collar shuts down properly, it always switches off the remotes too, whoever asked for it. A remote that is out of range misses this and stays on.
+
+If the Orange Pi is off, "Shutdown all" and "Reboot all" answer `PET OFFLINE`. The actions for the other remotes and for this remote still work.
+
+## When the Orange Pi is off or rebooting
+
+The radio belongs to the ESP32, so the remotes stay connected. They show `BRAIN OFFLINE`, `REBOOTING` or `WAKING UP`. FIND, haptics and stealth still work, because the ESP32 handles them itself. Other commands are answered with "no brain".
+
+## Setup
+
+1. Set **USB CDC On Boot: Enabled** for the collar, then flash `esp32/collarpet_esp32`.
+2. Copy `pi/collarpet.py` **and** `pi/lora_link.py` to the Orange Pi and restart the runtime.
+3. Create a private key on the computer you flash from: `python tools/make_lora_key.py`
+4. Flash the collar again and flash every remote with `remote/collarpet_remote`.
+
+After steps 1 and 2 the collar already works with remotes on firmware v4.6. A v4.6 remote that is acting as master does not step down for the collar: restart it, or update it. Once the collar has a key, it only accepts remotes with the same key.
+
+### The private key
+
+`make_lora_key.py` writes the same random key to `collarpet_secrets.h` in both sketch folders. Git ignores these files. Do not publish them, or firmware binaries built with them.
+
+Without a key the network is **open**: anybody nearby with a LoRa radio can send commands, and can switch off the remotes. The collar refuses `POWER` commands, so "Shutdown all" and "Reboot all" on a remote answer `REFUSED` until you set a key.
+
+With a key:
+
+- commands and their acknowledgements are signed, and recorded commands cannot be replayed
+- packets are **not encrypted**, so others can read the pet state and song titles
+- the pet state and the "master leaving" message are not signed, so they can be faked, but they cannot control the collar
+
+If a remote's flash is erased completely, restart the collar too. Its command counter starts over, and the collar would otherwise ignore it.
+
+### Choosing the link
+
+The Orange Pi reads the environment variable `COLLARPET_REMOTE_TRANSPORT`:
+
+| Value | Meaning |
+|---|---|
+| `auto` (default) | LoRa while the collar's radio works, otherwise the Bluetooth bridge |
+| `lora` | LoRa only |
+| `ble` | Bluetooth bridge |
+
+## Radio settings
+
+869.525 MHz, 125 kHz bandwidth, spreading factor 8, coding rate 4/7, 14 dBm, preamble 8, TCXO 1.6 V, private sync word. Collar and remotes must use the same values, which are defined in `collarpet_lora.h`.
+
+These settings are for the EU band 869.40–869.65 MHz, which allows 10 % transmit time. The collar and remotes budget their airtime to stay below that. Other regions need other settings.
+
+A full state packet takes about half a second to send. That is why the state is coarser than over Bluetooth, is sent at most every 5 seconds, and is only sent while a remote is listening.
+
+## Packets
+
+Fields are separated by `|`. IDs are the 12 hex digits of the chip's MAC address. `mac` is an HMAC-SHA256 shortened to 64 bits.
+
+| Packet | Direction | Purpose |
+|---|---|---|
+| `CP1\|MASTER\|collar\|n\|COLLAR\|nonce\|K/O\|mac` | collar → all | Beacon every 30 s. The nonce is new on each boot; K = private key, O = open |
+| `CP1\|QUERY\|remote` | remote → collar | Search and keep-alive |
+| `CP3\|CMD\|collar\|remote\|seq\|command\|mac` | remote → collar | Signed command, up to 4 tries |
+| `CP3\|ACK\|collar\|remote\|seq\|status\|mac` | collar → remote | `OK`, `NOBRAIN` or `DENIED` |
+| `CP2\|PET\|collar\|fields` | collar → all | Pet state, 20 comma-separated fields |
+| `CP2\|DIAG\|collar\|fields` | collar → all | Sensor values, sent when a remote asks |
+| `CP3\|POWER\|collar\|seq\|action\|except\|mac` | collar → all | Remotes `SHUTDOWN` or `REBOOT`, except the given ID (`-` = none). Sent twice |
+| `CP1\|MASTER_LEAVING\|collar` | collar → all | The collar is going to sleep |
+| `CP1\|CMD\|remote\|command` | remote → collar | Old v4.6 command, open network only |
+
+Allowed commands: `STEALTH`, `COLLAR_LED`, `FLASHBANG`, `FIND`, `PET`, `GEAR`, `EAR`, `TAIL`, `DISPLAY`, `HAPTIC`, `VU`, `POWER`. The collar itself also handles `DIAG`, `SYNC`, `REMOTES|SHUTDOWN` and `REMOTES|REBOOT`. Rescue Wi-Fi is not available over LoRa.
+
+UART lines between ESP32 and Orange Pi are listed at the top of `collarpet_esp32.ino`.
+
+## Troubleshooting
+
+The collar reports on its USB serial console, and `status.json` on the Orange Pi has a `lora` section.
+
+| Message | Meaning |
+|---|---|
+| `BUSY never goes low` | Check BUSY, RESET, 3.3 V and GND |
+| `SPI read .... instead of 1424` | Check MOSI, SCK, MISO and NSS |
+| `transmit timed out, check DIO1` | The DIO1 wire is loose |
+| `command with a wrong signature ignored` | Different key, or the collar has just restarted. The remote retries by itself |
+| Remote shows `NEEDS KEY` | The collar has a key and this remote does not |
+
+A missing or loose radio does not stop the collar. It tries again every 30 seconds, and every 5 minutes after several failures.
+
+## Tests
+
+`python tests/run_tests.py` checks the protocol and the Orange Pi side without any hardware. It needs a C++ compiler for the protocol part.
 
 ## UI philosophy
 

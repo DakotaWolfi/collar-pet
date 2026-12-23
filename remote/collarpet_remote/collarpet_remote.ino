@@ -1,4 +1,7 @@
-// CollarPet Remote Network v4.6.0 - pet-first UI + lean LoRa state + Pi battery placeholder
+// CollarPet Remote Network
+//
+// The remote connects to the collar's own LoRa node. Older ways still work when
+// no collar radio is heard: one remote is elected master and bridges over BLE.
 #include <Arduino.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -10,6 +13,9 @@
 #include "faces_generated.h"
 #include <Preferences.h>
 #include <Wire.h>
+#include "collarpet_lora.h"
+
+static const char *REMOTE_VERSION = "5.0.0";
 
 #define ENABLE_NEOPIXELS 1
 #define ENABLE_LOCAL_BH1750 0
@@ -68,14 +74,10 @@ static constexpr int LORA_SCK_PIN = 9;
 static constexpr int LORA_MISO_PIN = 11;
 static constexpr int LORA_MOSI_PIN = 10;
 
-// EU868 prototype channel. Keep this centralized so region/channel changes are easy.
-static constexpr float LORA_FREQ_MHZ = 869.525f;
-static constexpr float LORA_BW_KHZ = 125.0f;
-static constexpr uint8_t LORA_SF = 8;
-static constexpr uint8_t LORA_CR = 7;
-static constexpr int8_t LORA_TX_DBM = 14;
+// Radio settings are shared with the collar: see collarpet_lora.h.
 static constexpr uint32_t LORA_MASTER_BEACON_MS = 30000;
-static constexpr uint32_t LORA_QUERY_MS = 5000;
+static constexpr uint32_t LORA_QUERY_MS = 5000;        // while searching
+static constexpr uint32_t LORA_KEEPALIVE_MS = 30000;   // once connected
 static constexpr uint32_t LORA_MASTER_STALE_MS = 90000;
 static constexpr uint32_t LORA_ELECTION_DELAY_MS = 5000;
 static constexpr uint32_t LORA_ELECTION_WINDOW_MS = 2500;
@@ -119,6 +121,35 @@ int reportedNetworkSize = 1;
 int16_t lastLoRaRssi = -127;
 int16_t lastMasterRssi = -127;
 float lastLoRaSnr = -99.0f;
+
+// Direct link to the collar's LoRa node.
+bool masterIsCollar = false;
+bool collarHasKey = false;
+char collarNonce[cplora::NONCE_SIZE] = {0};
+cplora::AirtimeBudget loraAirtime;
+
+static constexpr uint8_t COMMAND_TRIES = 4;
+static constexpr uint8_t COMMAND_QUEUE_LEN = 4;
+String commandQueue[COMMAND_QUEUE_LEN];   // [0] is the one being sent
+uint8_t commandCount = 0;
+uint8_t commandTries = 0;
+uint32_t commandSeq = 0;
+uint32_t commandNextMs = 0;
+const char *linkNotice = "";              // shown in the menu title
+
+// BLE callbacks run in another task. They must not touch the radio or the
+// e-paper, so they only set these flags for loop().
+volatile bool bleMasterPending = false;
+volatile bool bleStatePending = false;
+volatile bool bleGoodNightPending = false;
+
+// Short local acknowledgement flash whenever the remote sends an action.
+uint32_t remoteFeedbackUntilMs = 0;
+
+// Protect a freshly selected collar-brightness value from one stale mirrored
+// packet arriving before the Pi has processed the command.
+uint32_t collarLedSelectionHoldUntilMs = 0;
+
 int16_t collarBleRssi = -127;  // Pi may send Q|<RSSI>; unknown until then.
 
 // Autonomous election: among full CollarPet remotes, the lexicographically
@@ -314,7 +345,8 @@ bool displayIsInverted() {
     if (remoteDisplayMode == REMOTE_DISPLAY_INVERTED) return true;
     if (remoteDisplayMode == REMOTE_DISPLAY_NORMAL) return false;
 
-    if (state.lux >= 0) {
+    // Over LoRa the collar decides dark/bright itself (see applyLoRaPetState).
+    if (!masterIsCollar && state.lux >= 0) {
         if (!autoDisplayInverted && state.lux <= DISPLAY_AUTO_DARK_LUX) autoDisplayInverted = true;
         else if (autoDisplayInverted && state.lux >= DISPLAY_AUTO_BRIGHT_LUX) autoDisplayInverted = false;
     }
@@ -392,13 +424,6 @@ void printIntOrDash(int value) {
 #if ENABLE_NEOPIXELS
 uint32_t pixelLastFrameMs = 0;
 float pixelPhase = 0.0f;
-
-// Short local acknowledgement flash whenever the remote sends an action.
-uint32_t remoteFeedbackUntilMs = 0;
-
-// Protect a freshly selected collar-brightness value from one stale mirrored
-// packet arriving before the Pi has processed the command.
-uint32_t collarLedSelectionHoldUntilMs = 0;
 
 uint8_t scale8(uint8_t value, float scale) {
     float x = value * scale;
@@ -608,7 +633,17 @@ char pendingMasterRequester[13] = {0};
 char pendingShutdownRequester[13] = {0};
 uint8_t vuModeSetting = 0;        // 0 Auto, 1 Always, 2 Off
 uint8_t vuSensitivitySetting = 1; // 0 Low, 1 Normal, 2 High
-uint8_t vuPaletteSetting = 0;     // 0 Classic, 1 Ice, 2 Fire, 3 Rainbow
+uint8_t vuPaletteSetting = 0;     // index into VU_PALETTES
+
+// Names understood by the collar firmware (VU_PALETTE command).
+static const char *const VU_PALETTES[] = {"AUTO", "CLASSIC", "OCEAN", "SUNSET", "PLASMA", "MONO"};
+static constexpr int VU_PALETTE_COUNT = sizeof(VU_PALETTES) / sizeof(VU_PALETTES[0]);
+
+// Gear setup used to be on the BLE master only. With the collar as master every
+// remote is equal, so all of them get it.
+bool hasFullMenu() {
+    return remoteRole == ROLE_MASTER || masterIsCollar;
+}
 
 bool isDiagnosticPage(uint8_t page) {
     return (
@@ -628,17 +663,17 @@ int menuItemCount(uint8_t page) {
         case MENU_FLASHBANG: return 2;
         case MENU_FIND: return 1;
         case MENU_PET: return 3;
-        case MENU_TAIL: return remoteRole == ROLE_MASTER ? 10 : 2;
+        case MENU_TAIL: return hasFullMenu() ? 10 : 2;
         case MENU_TAIL_MOVE: return 12;
         case MENU_TAIL_LED: return 8;
-        case MENU_EARS: return remoteRole == ROLE_MASTER ? 8 : 1;
+        case MENU_EARS: return hasFullMenu() ? 8 : 1;
         case MENU_EARS_ACTION: return 4;
         case MENU_HAPTIC: return 2;
         case MENU_REMOTE_HAPTIC: return 3;
         case MENU_VU: return 3;
         case MENU_VU_MODE: return 3;
         case MENU_VU_SENS: return 3;
-        case MENU_VU_PALETTE: return 4;
+        case MENU_VU_PALETTE: return VU_PALETTE_COUNT;
         case MENU_NETWORK: return 1;
         case MENU_DISPLAY: return 5;
         case MENU_DIAGNOSTICS: return 4;
@@ -647,7 +682,7 @@ int menuItemCount(uint8_t page) {
         case MENU_DIAG_RF:
         case MENU_DIAG_LINK:
             return 1;
-        case MENU_COLLAR: return remoteRole == ROLE_MASTER ? 6 : 4;
+        case MENU_COLLAR: return hasFullMenu() ? 6 : 4;
         case MENU_CONFIRM_SHUTDOWN_ALL:
         case MENU_CONFIRM_SHUTDOWN_LOCAL:
         case MENU_CONFIRM_SHUTDOWN_NODES:
@@ -690,10 +725,10 @@ const char *menuTitle(uint8_t page) {
         case MENU_COLLAR: return "POWER";
         case MENU_CONFIRM_SHUTDOWN_ALL: return "SHUTDOWN ALL?";
         case MENU_CONFIRM_SHUTDOWN_LOCAL: return "SHUTDOWN LOCAL?";
-        case MENU_CONFIRM_SHUTDOWN_NODES: return "SHUTDOWN NODES?";
+        case MENU_CONFIRM_SHUTDOWN_NODES: return "SHUTDOWN OTHERS?";
         case MENU_CONFIRM_REBOOT_ALL: return "REBOOT ALL?";
         case MENU_CONFIRM_REBOOT_LOCAL: return "REBOOT LOCAL?";
-        case MENU_CONFIRM_REBOOT_NODES: return "REBOOT NODES?";
+        case MENU_CONFIRM_REBOOT_NODES: return "REBOOT OTHERS?";
         case MENU_CONFIRM_MASTER_REQUEST: return "GRANT MASTER?";
         case MENU_CONFIRM_REMOTE_SHUTDOWN: return "ALLOW SHUTDOWN?";
     }
@@ -751,7 +786,7 @@ String menuItemText(uint8_t page, int index) {
         }
 
         case MENU_TAIL:
-            if (remoteRole == ROLE_MASTER) {
+            if (hasFullMenu()) {
                 if (index == 0) return state.gearEnabled ? "Gear: ON" : "Gear: OFF";
                 if (index == 1) return state.tailEnabled ? "Tail: ON" : "Tail: OFF";
                 if (index == 2) return state.tailActive ? "Active mode: ON" : "Active mode: OFF";
@@ -783,7 +818,7 @@ String menuItemText(uint8_t page, int index) {
         }
 
         case MENU_EARS:
-            if (remoteRole == ROLE_MASTER) {
+            if (hasFullMenu()) {
                 if (index == 0) return state.earsEnabled ? "Ears: ON" : "Ears: OFF";
                 if (index == 1) return state.earsActive ? "Active mode: ON" : "Active mode: OFF";
                 if (index == 2) return "Connect";
@@ -814,8 +849,9 @@ String menuItemText(uint8_t page, int index) {
         }
         case MENU_VU_MODE: { static const char *items[] = {"Auto", "Always on", "Off"}; return String(items[index]); }
         case MENU_VU_SENS: { static const char *items[] = {"Low", "Normal", "High"}; return String(items[index]); }
-        case MENU_VU_PALETTE: { static const char *items[] = {"Classic", "Ice", "Fire", "Rainbow"}; return String(items[index]); }
+        case MENU_VU_PALETTE: return VU_PALETTES[index];
         case MENU_NETWORK:
+            if (masterIsCollar) return "Connected to collar";
             return remoteRole == ROLE_MASTER ? "I am master" : "Request master";
 
         case MENU_DISPLAY: {
@@ -840,11 +876,11 @@ String menuItemText(uint8_t page, int index) {
         }
 
         case MENU_COLLAR:
-            if (remoteRole == ROLE_MASTER) {
-                static const char *m[] = {"Shutdown all", "Shutdown local", "Shutdown nodes", "Reboot all", "Reboot local", "Reboot nodes"};
+            if (hasFullMenu()) {
+                static const char *m[] = {"Shutdown all", "Shutdown this remote", "Shutdown other remotes", "Reboot all", "Reboot this remote", "Reboot other remotes"};
                 return String(m[index]);
             } else {
-                static const char *n[] = {"Request shutdown all", "Shutdown local", "Reboot all", "Reboot local"};
+                static const char *n[] = {"Request shutdown all", "Shutdown this remote", "Reboot all", "Reboot this remote"};
                 return String(n[index]);
             }
 
@@ -1073,6 +1109,7 @@ void drawStatusBar() {
 
 int networkSize() {
     if (remoteRole == ROLE_MASTER) return 1 + activeNodeCount();
+    if (masterIsCollar) return max(1, reportedNetworkSize);  // the collar is not a remote
     if (remoteRole == ROLE_NODE) return max(2, reportedNetworkSize);
 
     // SEARCH mode does not elect a role from peer traffic, but it can still
@@ -1085,6 +1122,13 @@ String masterBeaconPacket() {
 }
 
 void becomeMaster();
+void leaveCollar() {
+    masterIsCollar = false;
+    collarHasKey = false;
+    collarNonce[0] = '\0';
+    commandCount = 0;
+    commandTries = 0;
+}
 void becomeNode(const String &id);
 
 void resetElection() {
@@ -1160,6 +1204,15 @@ void makeRemoteId() {
 bool loraSend(const String &payload) {
     if (!loraOK) return false;
 
+    // Listen first: another device may be talking.
+    uint32_t waitStart = millis();
+    while (radio.getRSSI(false) > cplora::BUSY_RSSI_DBM && millis() - waitStart < 600) delay(10 + random(40));
+
+    if (!loraAirtime.take(millis(), radio.getTimeOnAir(payload.length()) / 1000 + 1)) {
+        Serial.println("[LORA] airtime used up, packet skipped");
+        return false;
+    }
+
     // RadioLib's Arduino String transmit overload expects a mutable String&.
     String tx = payload;
 
@@ -1219,10 +1272,23 @@ String loraStatePacket() {
     return p;
 }
 
+void announceSong(const char *artist, const char *title) {
+    snprintf(songAnnouncementArtist, sizeof(songAnnouncementArtist), "%s", artist);
+    snprintf(songAnnouncementTitle, sizeof(songAnnouncementTitle), "%s", title);
+    songAnnouncementUntilMs = millis() + 2000;
+    songAnnouncementExpiredHandled = false;
+}
+
 void applyLoRaPetState(String payload) {
-    String fields[18];
+    static String lastPayload;
+    bool changed = payload != lastPayload;
+    lastPayload = payload;
+    String oldTitle = state.songTitle;
+
+    // 18 fields from remotes, 20 from the collar.
+    String fields[20];
     int count = 0, start = 0;
-    while (count < 18) {
+    while (count < 20) {
         int comma = payload.indexOf(',', start);
         if (comma < 0) { fields[count++] = payload.substring(start); break; }
         fields[count++] = payload.substring(start, comma);
@@ -1250,7 +1316,43 @@ void applyLoRaPetState(String payload) {
     else state.songArtist[0] = '\0';
     if (count >= 18) { fields[17].trim(); fields[17].toCharArray(state.songTitle, sizeof(state.songTitle)); }
     else state.songTitle[0] = '\0';
-    queueRedraw();
+    if (count >= 19 && (int32_t)(collarLedSelectionHoldUntilMs - millis()) <= 0) {
+        state.collarLedPercent = constrain(fields[18].toInt(), 0, 100);
+    }
+    if (count >= 20) {
+        int light = fields[19].toInt();  // 0 dark, 1 between, 2 bright
+        if (light == 0) autoDisplayInverted = true;
+        else if (light == 2) autoDisplayInverted = false;
+    }
+    if (masterIsCollar && state.songTitle[0] && oldTitle != state.songTitle) {
+        announceSong(state.songArtist, state.songTitle);
+    }
+    // The collar repeats its state regularly. Do not flash the e-paper for that.
+    if (changed) queueRedraw();
+}
+
+// <version>,<BLE>,<EF>,<lux>,<temp x10>,<hPa>,<bpm>,<GPS fix>,<Pi link>
+void applyLoRaDiag(const String &payload) {
+    String f[9];
+    int count = 0, start = 0;
+    while (count < 9) {
+        int comma = payload.indexOf(',', start);
+        if (comma < 0) { f[count++] = payload.substring(start); break; }
+        f[count++] = payload.substring(start, comma);
+        start = comma + 1;
+    }
+    if (count < 9) return;
+    f[0].toCharArray(state.collarVersion, sizeof(state.collarVersion));
+    state.bleCount = f[1].toInt();
+    state.efCount = f[2].toInt();
+    state.lux = f[3].toInt();
+    state.tempTenths = f[4].toInt();
+    state.pressureHpa = f[5].toInt();
+    state.bpm = f[6].toInt();
+    state.pulseValid = state.bpm > 0;
+    state.gpsFix = f[7].toInt() != 0;
+    state.espOk = f[8].toInt() != 0;
+    if (menuActive && isDiagnosticPage(menuPage)) queueRedraw();
 }
 
 void applyLoRaState(String payload) {
@@ -1323,6 +1425,7 @@ void enterRemoteDeepSleep() {
 
 void becomeMaster() {
     electionActive = false;
+    leaveCollar();
     remoteRole = ROLE_MASTER;
     reportedNetworkSize = 1;
     strncpy(masterId, remoteId, sizeof(masterId) - 1);
@@ -1337,6 +1440,10 @@ void becomeMaster() {
 
 void becomeNode(const String &id) {
     if (id.length() == 0 || id == remoteId) return;
+    if (remoteRole == ROLE_NODE && id == masterId) {
+        lastMasterSeenMs = millis();
+        return;
+    }
 
     electionActive = false;
     remoteRole = ROLE_NODE;
@@ -1372,19 +1479,179 @@ void rebootLocalRemote(uint32_t delayMs = 900) {
 }
 
 void requestMasterRole() {
-    if (!loraOK || remoteRole == ROLE_MASTER) return;
+    if (!loraOK || remoteRole == ROLE_MASTER || masterIsCollar) return;
     loraSend("CP1|REQMASTER|" + String(remoteId));
     hapticClick();
 }
 
+void updateMasterSignal() {
+    int before = loraRssiBars5(lastMasterRssi);
+    lastMasterSeenMs = millis();
+    lastMasterRssi = lastLoRaRssi;
+    if (loraRssiBars5(lastMasterRssi) != before) queueRedraw();
+}
+
+// Power messages arrive twice, and somebody could record and repeat them. The
+// last one is kept in flash because acting on it restarts this remote.
+bool isNewPowerMessage(uint32_t seq) {
+    Preferences prefs;
+    prefs.begin("collarpet", false);
+    bool isNew = prefs.getString("powerNonce", "") != collarNonce || seq > prefs.getUInt("powerSeq", 0);
+    if (isNew) {
+        prefs.putString("powerNonce", collarNonce);
+        prefs.putUInt("powerSeq", seq);
+    }
+    prefs.end();
+    return isNew;
+}
+
+void sendToCollar(const String &command);
+
+void handleCollarBeacon(const char *packet) {
+    cplora::Beacon beacon;
+    bool signatureOk = false;
+    if (!cplora::parseBeacon(packet, COLLARPET_LORA_KEY, beacon, signatureOk)) return;
+    // With a private key, only our own collar can produce a valid signature.
+    if (COLLARPET_LORA_KEY_SET && !signatureOk) return;
+    // Stay with the current collar while it is alive.
+    if (masterIsCollar && strcmp(beacon.collar, masterId) != 0) return;
+    // A collar that is using us as its BLE bridge does not need replacing.
+    if (remoteRole == ROLE_MASTER && bleClientConnected) return;
+
+    bool joined = !masterIsCollar;
+    if (joined) {
+        leaveCollar();
+        masterIsCollar = true;
+        linkNotice = "";
+        becomeNode(beacon.collar);
+        queueRedraw();
+    }
+    if (strcmp(collarNonce, beacon.nonce) != 0) {
+        // The collar restarted. Send a waiting command again right away.
+        strcpy(collarNonce, beacon.nonce);
+        commandTries = 0;
+        commandNextMs = millis() + 200 + random(300);
+    }
+    collarHasKey = beacon.keySet;
+    reportedNetworkSize = beacon.networkSize;
+    updateMasterSignal();
+    if (joined && (!collarHasKey || COLLARPET_LORA_KEY_SET)) sendToCollar("SYNC");
+}
+
+uint32_t nextCommandSeq() {
+    // Must never go backwards, also not after a restart: the upper bits count
+    // restarts in flash, the lower 12 count commands.
+    static uint32_t epoch = 0;
+    static uint32_t counter = 0;
+    if (epoch == 0 || counter >= 4095) {
+        Preferences prefs;
+        prefs.begin("collarpet", false);
+        epoch = prefs.getUInt("loraEpoch", 0) + 1;
+        prefs.putUInt("loraEpoch", epoch);
+        prefs.end();
+        counter = 0;
+    }
+    return (epoch << 12) | ++counter;
+}
+
+void sendToCollar(const String &command) {
+    if (collarHasKey && !COLLARPET_LORA_KEY_SET) {
+        linkNotice = "NEEDS KEY";
+        hapticReject();
+        queueRedraw();
+        return;
+    }
+    if (commandCount >= COMMAND_QUEUE_LEN) {
+        hapticReject();
+        return;
+    }
+    commandQueue[commandCount++] = command;
+    if (commandCount == 1) {
+        commandTries = 0;
+        commandNextMs = millis();
+        commandSeq = nextCommandSeq();
+    }
+}
+
+void finishCommand(const char *notice) {
+    Serial.printf("[COMMAND] %s: %s\n", commandQueue[0].c_str(), *notice ? notice : "confirmed");
+    if (*notice) hapticReject();
+    if (strcmp(linkNotice, notice) != 0) {
+        linkNotice = notice;
+        queueRedraw();
+    }
+    for (uint8_t i = 1; i < commandCount; ++i) commandQueue[i - 1] = commandQueue[i];
+    if (commandCount) commandCount--;
+    commandTries = 0;
+    commandNextMs = millis();
+    if (commandCount) commandSeq = nextCommandSeq();
+}
+
+void serviceCollarCommands() {
+    if (!masterIsCollar || !commandCount || (int32_t)(millis() - commandNextMs) < 0) return;
+    if (commandTries >= COMMAND_TRIES) {
+        finishCommand("NO ANSWER");
+        return;
+    }
+    char packet[cplora::MAX_PACKET + 1];
+    if (!cplora::buildCommand(packet, sizeof(packet), COLLARPET_LORA_KEY, collarNonce, masterId,
+                              remoteId, commandSeq, commandQueue[0].c_str())) {
+        finishCommand("BAD COMMAND");
+        return;
+    }
+    commandTries++;
+    loraSend(packet);
+    commandNextMs = millis() + 1300 + random(600);
+}
+
 void handleLoRaPacket(const String &packet) {
-    if (!packet.startsWith("CP1|") && !packet.startsWith("CP2|")) return;
+    if (!packet.startsWith("CP1|") && !packet.startsWith("CP2|") && !packet.startsWith("CP3|")) return;
 
     lastLoRaRssi = (int16_t)radio.getRSSI();
     lastLoRaSnr = radio.getSNR();
     Serial.print("[LORA] RX "); Serial.print(packet);
     Serial.print(" RSSI="); Serial.print(lastLoRaRssi);
     Serial.print(" SNR="); Serial.println(lastLoRaSnr, 1);
+
+    if (cplora::isCollarBeacon(packet.c_str())) {
+        handleCollarBeacon(packet.c_str());
+        return;
+    }
+
+    if (packet.startsWith("CP3|ACK|")) {
+        uint32_t seq = 0;
+        cplora::Status status;
+        if (masterIsCollar && commandCount &&
+            cplora::parseAck(packet.c_str(), COLLARPET_LORA_KEY, collarNonce, masterId, remoteId, seq, status) &&
+            seq == commandSeq) {
+            updateMasterSignal();
+            finishCommand(status == cplora::Status::OK ? "" :
+                          status == cplora::Status::NO_BRAIN ? "PET OFFLINE" : "REFUSED");
+        }
+        return;
+    }
+
+    if (packet.startsWith("CP3|POWER|")) {
+        char action[12], except[cplora::ID_SIZE];
+        uint32_t seq = 0;
+        if (!masterIsCollar ||
+            !cplora::parsePower(packet.c_str(), COLLARPET_LORA_KEY, collarNonce, masterId, seq,
+                                action, sizeof(action), except, sizeof(except))) return;
+        if (!isNewPowerMessage(seq) || strcmp(except, remoteId) == 0) return;
+        if (strcmp(action, "SHUTDOWN") == 0) shutdownLocalRemote();
+        else if (strcmp(action, "REBOOT") == 0) rebootLocalRemote();
+        return;
+    }
+
+    if (packet.startsWith("CP2|DIAG|")) {
+        int p = packet.indexOf('|', 9);
+        if (p > 0 && masterIsCollar && packet.substring(9, p) == masterId) applyLoRaDiag(packet.substring(p + 1));
+        return;
+    }
+
+    // The collar outranks other remotes. Of the older packets only its own
+    // state and goodbye matter.
+    if (masterIsCollar && !packet.startsWith("CP2|PET|") && !packet.startsWith("CP1|MASTER_LEAVING|")) return;
 
     if (packet.startsWith("CP1|MASTER|")) {
         String rest = packet.substring(11);
@@ -1403,9 +1670,7 @@ void handleLoRaPacket(const String &packet) {
             becomeNode(id);
         }
         if (id == masterId || remoteRole == ROLE_NODE) {
-            lastMasterSeenMs = millis();
-            lastMasterRssi = lastLoRaRssi;
-            queueRedraw();
+            updateMasterSignal();
         }
         return;
     }
@@ -1445,8 +1710,7 @@ void handleLoRaPacket(const String &packet) {
         if (p > 0) {
             String id = packet.substring(8, p);
             if (remoteRole == ROLE_NODE && masterId[0] && id == String(masterId)) {
-                lastMasterSeenMs = millis();
-                lastMasterRssi = lastLoRaRssi;
+                updateMasterSignal();
                 applyLoRaPetState(packet.substring(p + 1));
             }
         }
@@ -1484,7 +1748,7 @@ void handleLoRaPacket(const String &packet) {
 
     if (packet.startsWith("CP1|MASTER_LEAVING|")) {
         String id = packet.substring(19); id.trim();
-        if (id == masterId) { remoteRole = ROLE_UNDECIDED; masterId[0] = '\0'; lastMasterRssi = -127; resetElection(); BLEDevice::startAdvertising(); queueRedraw(); }
+        if (id == masterId) { leaveCollar(); remoteRole = ROLE_UNDECIDED; masterId[0] = '\0'; lastMasterRssi = -127; resetElection(); BLEDevice::startAdvertising(); queueRedraw(); }
         return;
     }
 
@@ -1548,6 +1812,14 @@ void handleLoRaPacket(const String &packet) {
 }
 
 void serviceLoRa() {
+    if (bleMasterPending) {
+        bleMasterPending = false;
+        becomeMaster();
+    }
+    if (bleStatePending) {
+        bleStatePending = false;
+        if (remoteRole == ROLE_MASTER) loraSend(loraStatePacket());
+    }
     if (!loraOK) return;
 
     if (loraPacketReady) {
@@ -1575,6 +1847,7 @@ void serviceLoRa() {
         if (remoteRole == ROLE_NODE && lastMasterSeenMs != 0 &&
             now - lastMasterSeenMs > LORA_MASTER_STALE_MS) {
             Serial.println("[ROLE] master stale; searching again");
+            leaveCollar();
             remoteRole = ROLE_UNDECIDED;
             masterId[0] = '\0';
             lastMasterRssi = -127;
@@ -1583,12 +1856,13 @@ void serviceLoRa() {
             queueRedraw();
         }
 
-        if (now - lastLoRaQueryMs >= LORA_QUERY_MS) {
+        if (now - lastLoRaQueryMs >= (remoteRole == ROLE_NODE ? LORA_KEEPALIVE_MS : LORA_QUERY_MS)) {
             lastLoRaQueryMs = now;
             loraSend("CP1|QUERY|" + String(remoteId));
         }
 
         serviceElection();
+        serviceCollarCommands();
     }
 }
 
@@ -1598,14 +1872,14 @@ bool initLoRa() {
     loraSPI.begin(LORA_SCK_PIN, LORA_MISO_PIN, LORA_MOSI_PIN, LORA_NSS_PIN);
 
     int16_t rc = radio.begin(
-        LORA_FREQ_MHZ,
-        LORA_BW_KHZ,
-        LORA_SF,
-        LORA_CR,
+        cplora::FREQ_MHZ,
+        cplora::BW_KHZ,
+        cplora::SF,
+        cplora::CR,
         RADIOLIB_SX126X_SYNC_WORD_PRIVATE,
-        LORA_TX_DBM,
-        8,
-        1.6,
+        cplora::TX_DBM,
+        cplora::PREAMBLE,
+        cplora::TCXO_V,
         false
     );
 
@@ -1624,7 +1898,7 @@ bool initLoRa() {
     }
 
     Serial.printf("[LORA] ready %.3f MHz SF%u BW%.0f CR4/%u node=%s\n",
-                  LORA_FREQ_MHZ, LORA_SF, LORA_BW_KHZ, LORA_CR, remoteId);
+                  cplora::FREQ_MHZ, cplora::SF, cplora::BW_KHZ, cplora::CR, remoteId);
     return true;
 }
 
@@ -1780,7 +2054,7 @@ void drawDiagnosticScreen() {
         if (remoteRole == ROLE_MASTER) {
             display.print("BLE collar "); display.print(bleClientConnected ? "OK" : "--");
         } else if (remoteRole == ROLE_NODE) {
-            display.print("Master ");
+            display.print(masterIsCollar ? "Collar " : "Master ");
             if (masterId[0]) display.print(masterId);
             else display.print("--");
         } else {
@@ -1813,6 +2087,8 @@ void drawMenuScreen() {
 
     display.setCursor(4, 3);
     display.print(menuTitle(menuPage));
+    display.setCursor(165, 3);
+    display.print(linkNotice);
     display.drawLine(2, 14, 247, 14, displayFg());
 
     const int count = menuItemCount(menuPage);
@@ -2061,14 +2337,12 @@ void parseCommand(String value) {
 
     if (value == "C") {
         queueRedraw();
-        if (remoteRole == ROLE_MASTER && loraOK) {
-            loraSend(loraStatePacket());
-        }
+        bleStatePending = true;
         return;
     }
 
     if (value == "ROLE|MASTER") {
-        becomeMaster();
+        bleMasterPending = true;
         return;
     }
 
@@ -2154,11 +2428,7 @@ void parseCommand(String value) {
         bool changed = title.length() && title != String(state.songTitle);
         title.toCharArray(state.songTitle, sizeof(state.songTitle));
         if (changed) {
-            String artist = String(state.songArtist);
-            artist.toCharArray(songAnnouncementArtist, sizeof(songAnnouncementArtist));
-            title.toCharArray(songAnnouncementTitle, sizeof(songAnnouncementTitle));
-            songAnnouncementUntilMs = millis() + 2000;
-            songAnnouncementExpiredHandled = false;
+            announceSong(state.songArtist, state.songTitle);
             queueRedraw();
         }
         return;
@@ -2235,7 +2505,9 @@ void notifyPiCommand(const String &command) {
     // Secondary remotes never talk directly to the Pi. Send their commands to
     // the currently elected LoRa master.
     if (remoteRole == ROLE_NODE) {
-        if (loraOK && masterId[0]) {
+        if (loraOK && masterIsCollar) {
+            sendToCollar(command);
+        } else if (loraOK && masterId[0]) {
             loraSend("CP1|CMD|" + String(remoteId) + "|" + command);
         }
         return;
@@ -2243,7 +2515,10 @@ void notifyPiCommand(const String &command) {
 
     // Until the Pi explicitly grants ROLE|MASTER, do not pretend to own the
     // collar connection.
-    if (remoteRole != ROLE_MASTER) return;
+    if (remoteRole != ROLE_MASTER) {
+        hapticReject();
+        return;
+    }
 
     if (!bleClientConnected || commandCharacteristic == nullptr) return;
 
@@ -2276,6 +2551,7 @@ void enterMenu(uint8_t page) {
 
     menuPage = page;
     preselectCurrent(page);
+    if (masterIsCollar && isDiagnosticPage(page)) sendToCollar("DIAG");
     queueRedraw();
 }
 
@@ -2379,7 +2655,7 @@ void menuSelect() {
             break;
 
         case MENU_TAIL:
-            if (remoteRole == ROLE_MASTER) {
+            if (hasFullMenu()) {
                 if (menuSelection == 0) notifyPiCommand(String("GEAR|ENABLE|") + (state.gearEnabled ? "0" : "1"));
                 else if (menuSelection == 1) notifyPiCommand(String("GEAR|TAIL|ENABLE|") + (state.tailEnabled ? "0" : "1"));
                 else if (menuSelection == 2) notifyPiCommand(String("GEAR|TAIL|ACTIVE|") + (state.tailActive ? "0" : "1"));
@@ -2418,7 +2694,7 @@ void menuSelect() {
         }
 
         case MENU_EARS:
-            if (remoteRole == ROLE_MASTER) {
+            if (hasFullMenu()) {
                 if (menuSelection == 0) notifyPiCommand(String("GEAR|EARS|ENABLE|") + (state.earsEnabled ? "0" : "1"));
                 else if (menuSelection == 1) notifyPiCommand(String("GEAR|EARS|ACTIVE|") + (state.earsActive ? "0" : "1"));
                 else if (menuSelection == 2) notifyPiCommand("GEAR|EARS|CONNECT");
@@ -2463,13 +2739,12 @@ void menuSelect() {
             hapticClick(); queueRedraw(); break;
 
         case MENU_VU_PALETTE: {
-            static const char *pal[] = {"CLASSIC", "ICE", "FIRE", "RAINBOW"};
-            vuPaletteSetting = menuSelection; notifyPiCommand(String("VU|PALETTE|") + pal[vuPaletteSetting]);
+            vuPaletteSetting = menuSelection; notifyPiCommand(String("VU|PALETTE|") + VU_PALETTES[vuPaletteSetting]);
             hapticClick(); queueRedraw(); break;
         }
 
         case MENU_NETWORK:
-            if (remoteRole != ROLE_MASTER) requestMasterRole();
+            if (remoteRole != ROLE_MASTER && !masterIsCollar) requestMasterRole();
             else hapticClick();
             break;
 
@@ -2496,7 +2771,7 @@ void menuSelect() {
             break;
 
         case MENU_COLLAR:
-            if (remoteRole == ROLE_MASTER) {
+            if (hasFullMenu()) {
                 if (menuSelection == 0) enterMenu(MENU_CONFIRM_SHUTDOWN_ALL);
                 else if (menuSelection == 1) enterMenu(MENU_CONFIRM_SHUTDOWN_LOCAL);
                 else if (menuSelection == 2) enterMenu(MENU_CONFIRM_SHUTDOWN_NODES);
@@ -2516,6 +2791,9 @@ void menuSelect() {
             else if (remoteRole == ROLE_MASTER) {
                 if (loraOK) loraSend("CP1|POWER|" + String(remoteId) + "|ALL|SHUTDOWN");
                 notifyPiCommand("POWER|SHUTDOWN"); showLocalPowerScreen(POWER_SCREEN_SHUTDOWN, false);
+            } else if (masterIsCollar) {
+                // The collar tells every remote to shut down once it accepts.
+                notifyPiCommand("POWER|SHUTDOWN"); hapticClick(); closeMenu();
             } else {
                 loraSend("CP1|REQPOWER|" + String(remoteId) + "|SHUTDOWN_ALL"); hapticClick(); closeMenu();
             }
@@ -2528,6 +2806,7 @@ void menuSelect() {
         case MENU_CONFIRM_SHUTDOWN_NODES:
             if (menuSelection == 0) menuBack();
             else if (remoteRole == ROLE_MASTER) { loraSend("CP1|POWER|" + String(remoteId) + "|NODES|SHUTDOWN"); hapticDouble(); closeMenu(); }
+            else if (masterIsCollar) { notifyPiCommand("REMOTES|SHUTDOWN"); hapticClick(); closeMenu(); }
             break;
 
         case MENU_CONFIRM_REBOOT_ALL:
@@ -2536,7 +2815,8 @@ void menuSelect() {
                 if (loraOK) loraSend("CP1|POWER|" + String(remoteId) + "|ALL|REBOOT");
                 notifyPiCommand("POWER|REBOOT"); showLocalPowerScreen(POWER_SCREEN_REBOOT, false);
             } else {
-                loraSend("CP1|CMD|" + String(remoteId) + "|POWER|REBOOT"); hapticClick(); closeMenu();
+                // With the collar as master, it restarts all remotes once it accepts.
+                notifyPiCommand("POWER|REBOOT"); hapticClick(); closeMenu();
             }
             break;
 
@@ -2547,6 +2827,7 @@ void menuSelect() {
         case MENU_CONFIRM_REBOOT_NODES:
             if (menuSelection == 0) menuBack();
             else if (remoteRole == ROLE_MASTER) { loraSend("CP1|POWER|" + String(remoteId) + "|NODES|REBOOT"); hapticDouble(); closeMenu(); }
+            else if (masterIsCollar) { notifyPiCommand("REMOTES|REBOOT"); hapticClick(); closeMenu(); }
             break;
 
         case MENU_CONFIRM_MASTER_REQUEST:
@@ -2746,17 +3027,17 @@ class ServerCallbacks : public BLEServerCallbacks {
         if (powerScreenMode == POWER_SCREEN_SHUTDOWN && terminalScreenLocked) {
             // This is the one intentional post-command refresh: Linux has
             // disappeared, so replace SHUTTING DOWN with the final GOOD NIGHT.
-            shutdownGoodNight = true;
-            xQueueReset(displayQueue);
-            drawPowerScreen(powerScreenMode);
-            scheduleDeepSleep();
+            bleGoodNightPending = true;
         } else if (powerScreenMode == POWER_SCREEN_NONE) {
             queueRedraw();
         }
 
-        delay(100);
-        BLEDevice::startAdvertising();
-        Serial.println("[BLE] advertising restarted");
+        // A node leaves the collar's Bluetooth alone.
+        if (remoteRole != ROLE_NODE) {
+            delay(100);
+            BLEDevice::startAdvertising();
+            Serial.println("[BLE] advertising restarted");
+        }
     }
 };
 
@@ -2765,7 +3046,8 @@ void setup() {
     delay(1000);
 
     Serial.println();
-    Serial.println("CollarPet Remote Network V4.2");
+    Serial.printf("CollarPet Remote Network V%s, LoRa key %s\n", REMOTE_VERSION,
+                  COLLARPET_LORA_KEY_SET ? "private" : "OPEN");
     Serial.println("Heltec Vision Master E213 V1.0");
 
     displayQueue = xQueueCreate(1, sizeof(DisplayCommand));
@@ -2896,6 +3178,14 @@ void loop() {
         songAnnouncementExpiredHandled = true;
         songAnnouncementUntilMs = 0;
         queueRedraw();
+    }
+
+    if (bleGoodNightPending) {
+        bleGoodNightPending = false;
+        shutdownGoodNight = true;
+        xQueueReset(displayQueue);
+        drawPowerScreen(powerScreenMode);
+        scheduleDeepSleep();
     }
 
     updateRemoteBattery();
