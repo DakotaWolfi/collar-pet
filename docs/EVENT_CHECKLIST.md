@@ -8,7 +8,7 @@ For taking CollarPet to an event such as 40C3. Do the first part at home, with t
 2. `python tools/make_lora_key.py`, once.
 3. Flash the collar (`esp32/collarpet_esp32`, **USB CDC On Boot: Enabled**) and **all** remotes (`remote/collarpet_remote`). Old remotes cannot hear the new channel.
 4. Check that the runtime on the Orange Pi is not newer than the one these changes are based on. This must print `9.5.8-audio-speech-gate` (or a `9.7` version, if it was already updated): `grep -m1 '^VERSION' /home/jenna/collarpet/collarpet.py`
-5. Copy `pi/collarpet.py`, `pi/lora_link.py`, `pi/music_feel.py` and `pi/pet_life.py` to the Orange Pi, create `state/rgb_collar_address` (see `pi/services/README.md`) and restart the runtime.
+5. Copy `pi/collarpet.py`, `pi/lora_link.py`, `pi/music_feel.py`, `pi/pet_life.py` and `pi/wolf_face.py` to the Orange Pi, create `state/rgb_collar_address` (see `pi/services/README.md`) and restart the runtime.
 6. Check on the collar display: `L` in the top line means that remotes are connected over LoRa.
 
 ## Test

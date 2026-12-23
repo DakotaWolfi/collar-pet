@@ -71,6 +71,7 @@ import serial
 import lora_link
 import music_feel
 import pet_life
+import wolf_face
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from iledcolor_collar import IledColorPanel
 
@@ -94,7 +95,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.9.0-alive"
+VERSION = "9.10.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -290,6 +291,10 @@ WOLF_VARIANTS = {
 }
 # Signs of life (pet_life.py): thoughts, greetings, wandering moods, resting gear.
 LIFE_ENABLED = os.environ.get("COLLARPET_LIFE", "1").lower() not in ("0", "false", "no", "off")
+
+# parametric: the wolf is drawn from movable parts (wolf_face.py)
+# drawings:   the finished pictures in assets/wolves
+FACE_STYLE = os.environ.get("COLLARPET_FACES", "parametric").strip().lower()
 
 # Environment / fusion thresholds
 DARK_LUX = 10.0
@@ -4522,6 +4527,16 @@ def build_now_playing_screen():
 
 
 
+def current_wolf():
+    if FACE_STYLE != "drawings":
+        try:
+            # The thought changes at most once per minute; the expression varies with it.
+            return wolf_face.render(wolf_face.face_for(world.mood, world.reason, world.thought or None))
+        except Exception as e:
+            LOGGER.warning("wolf face failed, using the drawing: %s", e)
+    return load_wolf(world.mood)
+
+
 def load_wolf(mood):
     art_alias = {
         "suspicious": "annoyed", "sleepy": "sleep",
@@ -4619,7 +4634,7 @@ def build_screen():
     portrait_right = 106
     portrait_top = 19
 
-    wolf = load_wolf(world.mood)
+    wolf = current_wolf()
     if wolf:
         wolf = wolf.copy()
         # Bigger than v9.4.1 and matched to the remote's visual weight.

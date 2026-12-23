@@ -10,6 +10,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_pi_lora import load_runtime
 import pet_life
+import wolf_face
 
 
 def life(seed=1):
@@ -84,6 +85,37 @@ class Logic(unittest.TestCase):
                     self.assertTrue(all(3 <= p <= 5 for p in pose))
             self.assertGreaterEqual(moves, 1)
             self.assertLess(moves, 900, mood)       # before: 1200
+
+
+class Faces(unittest.TestCase):
+    def test_every_mood_has_its_own_face(self):
+        schema = (Path(__file__).resolve().parents[1] / "pi/brain/petmind_schema_v0_3.py").read_text(encoding="utf-8")
+        names = {}
+        exec(schema, names)
+        for mood in names["EXPRESSIONS"] + ["sleep"]:
+            self.assertIn(mood, wolf_face.FACES)
+        for face in wolf_face.REASONS.values():
+            self.assertIn(face, wolf_face.FACES)
+        pictures = {wolf_face.render(face).tobytes() for face in wolf_face.FACES.values()}
+        self.assertEqual(len(pictures), len(wolf_face.FACES))
+
+    def test_every_variation_can_be_drawn(self):
+        for mood in list(wolf_face.FACES) + ["unknown"]:
+            for seed in range(12):
+                image = wolf_face.render(wolf_face.face_for(mood, "", str(seed)))
+                self.assertEqual((image.size, image.mode), ((102, 96), "1"))
+                box = wolf_face.Image.eval(image.convert("L"), lambda p: 255 - p).getbbox()
+                self.assertTrue(box[0] > 0 and box[1] > 0 and box[2] < 102 and box[3] < 96, (mood, seed, box))
+                black = image.histogram()[0] / (102 * 96)
+                self.assertTrue(0.15 < black < 0.45, (mood, seed, black))
+        first = wolf_face.face_for("idle", "", "same thought")
+        self.assertEqual(first, wolf_face.face_for("idle", "", "same thought"))     # no flicker
+
+    def test_ears_really_move(self):
+        base = wolf_face.FACES["idle"]
+        up = wolf_face.render(base).crop((0, 0, 51, 30)).tobytes()
+        down = wolf_face.render(wolf_face.replace(base, ear_left=25)).crop((0, 0, 51, 30)).tobytes()
+        self.assertNotEqual(up, down)
 
 
 class Runtime(unittest.IsolatedAsyncioTestCase):
@@ -173,6 +205,17 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         cp.mind.life = life()
         cp.mind.load()
         self.assertEqual(cp.mind.life.attention_count, 1)
+
+    def test_screen_shows_the_face_and_survives_an_error(self):
+        cp = self.cp
+        cp.world.mood = "happy"
+        happy = cp.build_screen().tobytes()
+        cp.world.mood = "annoyed"
+        self.assertNotEqual(happy, cp.build_screen().tobytes())
+        with mock.patch.object(cp.wolf_face, "render", side_effect=RuntimeError("test")), \
+                mock.patch.object(cp, "load_wolf", return_value=None) as drawing:
+            self.assertEqual(cp.build_screen().size, (250, 122))
+            drawing.assert_called_once_with("annoyed")
 
     def test_switched_off(self):
         cp = self.cp

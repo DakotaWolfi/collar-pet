@@ -31,6 +31,10 @@ It started as a wearable pet-computer experiment and has grown into a platform f
 
 ## It has opinions
 
+![The wolf changes its expression](docs/images/collarpet-wolf-faces.gif)
+
+The wolf is drawn from movable parts: ears, eyes, brows and mouth each have their own settings ([how it works](docs/WOLF_FACE.md)).
+
 ![Thoughts on the collar display](docs/images/collarpet-signs-of-life.png)
 
 When nothing happens, the pet still thinks, daydreams and remembers who it has met. These are pictures made by the real display code with example data.
@@ -203,6 +207,7 @@ More detailed subsystem documentation is available in [`docs/`](docs/README.md),
 - [Hardware status](docs/HARDWARE_STATUS.md)
 - [Luma voice commands](docs/VOICE_COMMANDS_PLAN.md)
 - [Signs of life](docs/SIGNS_OF_LIFE.md)
+- [The parametric wolf](docs/WOLF_FACE.md)
 - [The NPU of the Orange Pi](docs/NPU.md)
 - [PetMind real-world training](docs/PETMIND_REAL_TRAINING.md)
 

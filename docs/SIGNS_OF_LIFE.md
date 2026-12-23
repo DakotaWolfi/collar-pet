@@ -8,7 +8,7 @@
 - **Wandering mood.** Every few minutes the mood drifts for half a minute: content, curious, smug, looking for friends when bored, sleepy at night.
 - **Music comes before darkness.** Before, the pet slept in every dark room, also at a party.
 - **Resting gear.** In active mode the ears hold a position that suits the mood and then move. The tail wags for a moment and rests. Before, both moved twice per second without a pause. The range of the servos is unchanged.
-- **Second drawings** of the curious and the fox-found wolf are now used too.
+- **A face that moves.** The wolf looks around, turns its ears and winks. See [The parametric wolf](WOLF_FACE.md).
 
 ## Limits
 
