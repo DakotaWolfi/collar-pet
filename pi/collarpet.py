@@ -104,7 +104,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.18.0-alive"
+VERSION = "9.18.1-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -2544,7 +2544,8 @@ async def print_friend_task():
             await channel.open()
             while not stop_event.is_set():
                 metering = VU_MODE == "ALWAYS" or (VU_MODE == "AUTO" and audio.music)
-                data = print_friend.broadcast("music" if metering else world.mood, STEALTH)
+                data = print_friend.broadcast(
+                    print_friend.music(VU_PALETTE, world.mood) if metering else world.mood, STEALTH)
                 if data != sent:
                     await channel.request("friend", data=data.hex())
                     if sent is None:

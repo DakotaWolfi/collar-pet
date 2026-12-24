@@ -15,7 +15,14 @@ NOT_HERE = 0xFF
 STATES = ("ready", "busy", "printing", "printed", "paper_low", "paper_empty", "trouble")
 MOODS = ("idle", "content", "curious", "searching", "tracking", "happy", "social", "smug", "listening",
          "sleep", "sleepy", "annoyed", "suspicious", "startled", "overwhelmed", "confused", "foxfound",
-         "music")               # not a mood: the light bar shows the level meter
+         # Not moods: the light bar shows the level meter, in this colour theme.
+         "music", "music_ocean", "music_sunset", "music_plasma", "music_mono", "music_fire", "music_ice",
+         "music_rainbow")
+# AUTO picks the theme by mood, like autoVUPaletteForMood() in 90_LEDEngine.ino.
+AUTO_THEMES = {"sleep": "MONO", "sleepy": "MONO", "curious": "OCEAN", "listening": "OCEAN", "searching": "OCEAN",
+               "idle": "OCEAN", "happy": "RAINBOW", "social": "CLASSIC", "content": "CLASSIC", "annoyed": "FIRE",
+               "foxfound": "FIRE", "suspicious": "SUNSET", "tracking": "SUNSET", "overwhelmed": "PLASMA",
+               "confused": "PLASMA", "smug": "PLASMA", "startled": "PLASMA"}
 
 NEAR_RSSI, FAR_RSSI = -80, -88      # different limits, so that it does not flicker at the edge
 FORGET_SECONDS = 60.0
@@ -36,6 +43,12 @@ REMARKS = {
     "paper_empty": ("searching", ("Feed my friend! Paper!", "My friend is starving!")),
     "trouble": ("confused", ("My friend feels sick.", "Print Pet needs help!")),
 }
+
+
+def music(palette, mood):
+    """What to broadcast instead of the mood while the level meter is on."""
+    theme = AUTO_THEMES.get(mood, "CLASSIC") if palette == "AUTO" else palette
+    return "music" if theme == "CLASSIC" else "music_" + theme.lower()
 
 
 def broadcast(mood, stealth):

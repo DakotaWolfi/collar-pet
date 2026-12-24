@@ -1,6 +1,7 @@
 """The Print Pet as a friend: the logic, the real collarpet.py and the Bluetooth broker."""
 import importlib.util
 import random
+import re
 import sys
 import tempfile
 import unittest
@@ -107,6 +108,24 @@ class Runtime(unittest.TestCase):
         cp.mind.life.attention(cp.time.monotonic())
         self.advert()
         self.assertEqual(cp.mind.life.reaction[1], "being petted")
+
+    def test_music_themes(self):
+        self.assertEqual(print_friend.music("AUTO", "happy"), "music_rainbow")
+        self.assertEqual(print_friend.music("CLASSIC", "happy"), "music")
+        for palette in self.cp.VU_PALETTES:
+            for mood in self.cp.pet_life.THOUGHTS:
+                self.assertIn(print_friend.music(palette, mood), print_friend.MOODS)
+        # AUTO is decided by the ESP32 for the collar itself: both must agree.
+        code = (PI.parent / "esp32/collarpet_esp32/90_LEDEngine.ino").read_text(encoding="utf-8")
+        code = code[code.index("autoVUPaletteForMood() {"):code.index("effectiveVUPalette() {")]
+        themes, waiting = {}, []
+        for kind, name in re.findall(r"(case MOOD_|return VU_PALETTE_)(\w+)", code):
+            if kind.startswith("case"):
+                waiting.append(name.lower())
+            else:
+                themes.update(dict.fromkeys(waiting, name))
+                waiting = []
+        self.assertEqual(themes, print_friend.AUTO_THEMES)
 
     def test_moods_match_the_runtime(self):
         self.assertLessEqual(set(self.cp.pet_life.THOUGHTS), set(print_friend.MOODS))
