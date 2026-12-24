@@ -19,7 +19,9 @@ Questions:
 - status
 - help
 
-Commands: lights on/off, stealth on (only a remote or the handheld can end it, because anybody nearby could say it), VU mode auto/always/off, song matcher auto/on/off, refresh display, attention, wake up, calm down, haptic feedback on/off, tail happy/home/shy, ears perk/relax/left/right/twitch/wiggle/tilt/center/listen/stop, ears react on/off, ears music on/off, gear vu on/off, connect tail/ears/gear, display test.
+She also answers "Who is a good girl?" without being called. It is the only sentence that needs no name.
+
+Commands: lights on/off, dim lights (half as bright), brighter lights (twice as bright), full lights, stealth on (only a remote or the handheld can end it, because anybody nearby could say it), VU mode auto/always/off, song matcher auto/on/off, refresh display, attention, wake up, calm down, haptic feedback on/off, tail happy/home/shy, ears perk/relax/left/right/twitch/wiggle/tilt/center/listen/stop, ears react on/off, ears music on/off, gear vu on/off, connect tail/ears/gear, display test.
 
 ## How it listens
 
@@ -34,7 +36,7 @@ Measured on the collar's Pi with two computer voices, half of the sentences with
 | commands added in 9.13.0 | 51 of 56 | 48 of 56 | |
 | slower speech that was not used for tuning (9.12.0) | 60 of 72 | 60 of 72 | 3 of 72 |
 
-These are clean computer voices. Real voices in a loud hall will do worse.
+These are clean computer voices. With the owner's own voice in a quiet room (2026-12-24) she recognised her name nearly every time and ignored Luna, Lunar and Lumos. A loud hall will do worse.
 
 - The name counts at the start of a sentence, or in the middle if it is very clear and a command follows.
 - "On" and "off" sound alike. When unsure, Luma asks.

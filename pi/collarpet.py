@@ -99,7 +99,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.13.0-alive"
+VERSION = "9.14.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -2890,8 +2890,8 @@ def luma_ask(question):
         "fox": bool(primary and primary.is_beacon and primary.rssi >= -55),
     }
     face, text = luma_talk.answer(question, facts, mind.life.rng)
-    mood = {"praise": "happy", "boy": "happy", "play": "happy", "love": "happy", "howl": "happy", "joke": "happy", "hello": "happy"}.get(question)
-    if question in ("praise", "love"):
+    mood = {"praise": "happy", "good girl": "happy", "boy": "happy", "play": "happy", "love": "happy", "howl": "happy", "joke": "happy", "hello": "happy"}.get(question)
+    if question in ("praise", "good girl", "love"):
         if LIFE_ENABLED:
             mind.life.attention(now)
         asyncio.create_task(esp_send("HAPTIC ATTENTION"))
@@ -3020,6 +3020,18 @@ def dispatch_luma_command(command: str, confidence: float = 0.0):
     if cmd == "ears music off":
         EARS_MUSIC_REACT=False; save_luma_settings(); print("[EARS MUSIC] disabled"); return
 
+    if cmd in ("lights dim", "lights brighter", "lights full"):
+        level = COLLAR_LED_PERCENT
+        if cmd == "lights dim":
+            level = max(10, level // 2) if level else 0
+        elif cmd == "lights brighter":
+            level = min(100, max(10, level * 2))
+        else:
+            level = 100
+        COLLAR_LED_PERCENT = level
+        save_runtime_settings()
+        luma_say("content" if cmd == "lights dim" else "happy", f"Lights at {level}%." if level else "They are off already.")
+        return
     if cmd == "lights off":
         if COLLAR_LED_PERCENT > 0:
             _luma_last_led_percent = COLLAR_LED_PERCENT

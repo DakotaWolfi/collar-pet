@@ -24,6 +24,8 @@ class LumaVoice:
     COMMAND_WINDOW_SECONDS = 6.0
 
     WAKE = "luma"
+    # The only question she answers without being called.
+    GOOD_GIRL = re.compile(r"\bwho(?:'s| is| was)?(?: (?:a|it|the|my|our|this|such a))? good (?:girl|wolf)\b")
     TOPICS = ("feel", "feeling", "name", "time", "battery", "song", "music", "playing", "joke", "friends")
     FILLERS = ("please", "the", "and", "can", "you", "a", "to", "my", "your", "now")   # ignored in commands
     BEFORE_WAKE = ("hey", "happy", "okay", "oh", "[unk]")     # "hey" is often heard as "happy"
@@ -50,7 +52,7 @@ class LumaVoice:
         "tail happy", "tail home", "tail shy",
         "ears center", "ears perk", "ears relax", "ears left", "ears right",
         "ears twitch", "ears wiggle", "ears listen", "ears tilt", "ears stop",
-        "lights on", "lights off",
+        "lights on", "lights off", "lights dim", "lights brighter", "lights full",
         "stealth on", "stealth off",
         "attention", "wake up", "calm down", "status",
         "haptic feedback on", "haptic feedback off",
@@ -82,6 +84,14 @@ class LumaVoice:
 
         "light on": "lights on",
         "light off": "lights off",
+        "dim lights": "lights dim",
+        "dim light": "lights dim",
+        "lights darker": "lights dim",
+        "brighter lights": "lights brighter",
+        "bright lights": "lights brighter",
+        "lights bright": "lights brighter",
+        "full lights": "lights full",
+        "full light": "lights full",
 
         "haptic on": "haptic feedback on",
         "haptic off": "haptic feedback off",
@@ -119,6 +129,8 @@ class LumaVoice:
         **{f"{vu} {said}": f"vu mode {mode}" for vu in ("vu", "view", "vu mode", "view mode", "vu meter")
            for said, mode in (("auto", "auto"), ("automatic", "auto"), ("always", "always"),
                               ("always on", "always"), ("on", "always"), ("off", "off"))},
+        "song matcher out": "song matcher auto",        # how the model often hears "auto"
+        "view mode out": "vu mode auto",
         **{f"{name} {mode}": f"song matcher {mode}" for mode in ("auto", "on", "off")
            for name in ("song matching", "song detection", "song recognition", "music matcher")},
     }
@@ -253,6 +265,12 @@ class LumaVoice:
 
     def interpret(self, words, window_open):
         """words: [(word, confidence)] of one utterance. Returns (wake, command, confidence)."""
+        if self.GOOD_GIRL.search(" ".join(w for w, _ in words)):
+            sure = min(c for w, c in words if w in ("who", "who's", "good", "girl", "wolf"))
+            if sure >= 0.7:
+                return False, "ask good girl", sure
+        if words[0][0] == "uma" and words[0][1] >= 0.95:        # the L gets lost now and then
+            words = [(self.WAKE, words[0][1])] + list(words[1:])
         for i, (word, confidence) in enumerate(words):
             if word != self.WAKE:
                 continue

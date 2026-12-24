@@ -69,7 +69,9 @@ class Hearing(unittest.TestCase):
                               ("view mode always on", "vu mode always"), ("vu off", "vu mode off"),
                               ("song matcher on", "song matcher on"), ("song detection off", "song matcher off"),
                               ("stealth mode", "stealth on"), ("how can i play with you", "ask play"),
-                              ("good girl", "ask praise"), ("good boy", "ask boy")):
+                              ("good girl", "ask praise"),
+                              ("dim the lights", "lights dim"), ("brighter lights please", "lights brighter"),
+                              ("that song is that", "ask song"), ("song matcher out", "song matcher auto"), ("good boy", "ask boy")):
             self.assertEqual(hear(said("luma " + text), False)[:2], (True, command), text)
         self.assertEqual(hear(said("luma what song is it"), False)[1], "ask song")
 
@@ -84,6 +86,16 @@ class Hearing(unittest.TestCase):
             self.voice.handle(said("status"))               # the window is used up
         self.assertEqual((self.commands, len(self.wakes)), (["status"], 1))
         self.assertEqual(len(self.log), 3)                  # talk that is not for Luma is not logged
+
+    def test_who_is_a_good_girl_needs_no_name(self):
+        hear = self.voice.interpret
+        for text in ("who is a good girl", "luma who is it good wolf", "who's a good girl", "she is two who is it good girl and [unk]"):
+            self.assertEqual(hear(said(text), False)[:2], (False, "ask good girl"), text)
+        for text in ("good girl", "a joke girl is the two", "who is a girl", "she is a good girl", "who is here"):
+            self.assertEqual(hear(said(text), False)[:2], (False, None), text)
+        self.assertEqual(hear([("who", 0.5), ("is", 1), ("a", 1), ("good", 1), ("girl", 1)], False)[1], None)
+        self.assertEqual(hear(said("uma tell me a joke"), False)[:2], (True, "ask joke"))
+        self.assertEqual(hear(said("cable that uma"), False)[:2], (False, None))
 
     def test_not_understood(self):
         with mock.patch.object(luma_voice.time, "monotonic") as clock:
@@ -181,6 +193,11 @@ class Answers(unittest.TestCase):
                                             ("song matcher auto", "AUDIO_MATCHER_MODE", "AUTO")):
                 cp.dispatch_luma_command(command, 0.9)
                 self.assertEqual(getattr(cp, setting), value)
+            cp.COLLAR_LED_PERCENT = 100
+            for command, level in (("lights dim", 50), ("lights dim", 25), ("lights brighter", 50), ("lights full", 100),
+                                   ("lights off", 0), ("lights dim", 0), ("lights on", 100)):
+                cp.dispatch_luma_command(command, 0.9)
+                self.assertEqual(cp.COLLAR_LED_PERCENT, level, command)
             cp.dispatch_luma_command("refresh display", 0.9)
             self.assertTrue(cp.force_epaper_refresh.is_set())
             cp.force_epaper_refresh.clear()

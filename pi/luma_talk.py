@@ -10,8 +10,9 @@ QUESTIONS = {
     "time": ("what time is it", "what is the time"),
     "battery": ("how is your battery", "battery", "are you hungry"),
     "friends": ("who is here", "who is there", "who is near", "any friends"),
-    "song": ("what song is this", "what is playing", "what music is this"),
-    "praise": ("good girl", "good wolf", "well done", "you are cute"),
+    "song": ("what song is this", "what song is that", "what is playing", "what music is this"),
+    "praise": ("good girl", "good wolf", "well done", "you are cute", "you are the cutest", "you are the cutest wolf"),
+    "good girl": ("who is a good girl", "who's a good girl", "who is the good girl", "who is a good wolf"),
     "boy": ("good boy",),
     "love": ("i love you", "love you"),
     "howl": ("howl", "can you howl"),
@@ -46,7 +47,7 @@ JOKES = (
     "What is a wolf's favourite key? The howl key.",
     "Why did the fox cross the hall? The badge said so.",
     "I would tell a UDP joke, but you might not get it.",
-    "There are 10 kinds of wolves. Those who count in binary, and me.",
+    "There are 10 kinds of wolves: those who know binary, and those who don't.",
     "My bark is worse than my byte.",
     "I ate a clock once. It was time consuming.",
 )
@@ -90,7 +91,9 @@ def answer(question, facts, rng):
             return "singing", f"This is {facts['song']}!"
         return "listening", "I do not know this one."
     if question == "praise":
-        return "petted", pick(("Yes! I am! Wag wag!", "Say it again!", "Best human!"))
+        return "petted", pick(("Yes! I am! Wag wag!", "Say it again!", "You are a good wolf too!"))
+    if question == "good girl":
+        return "petted", pick(("ME! Me me me!", "I am! I am! Wag wag!", "Is it me? It is ME!"))
     if question == "boy":
         return "smug", "Good GIRL, please! But thank you."
     if question == "love":
