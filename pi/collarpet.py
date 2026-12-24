@@ -40,6 +40,7 @@ import struct
 import time
 import glob
 import json
+import textwrap
 import csv
 import logging
 import sys
@@ -98,7 +99,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.12.0-alive"
+VERSION = "9.13.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -258,7 +259,7 @@ LUMA_MIN_CONFIDENCE = float(os.environ.get("COLLARPET_LUMA_MIN_CONFIDENCE", "0.5
 # E-paper responsiveness.
 # Mood/status changes use fast partial refreshes; a slower full refresh is only
 # used periodically to clean accumulated ghosting.
-# When it is cleaned with a full refresh is decided by epaper_panel.py.
+# A full refresh happens only at the start, after an error and on request.
 PARTIAL_REFRESH_INTERVAL = 2.0      # petting, greetings, song, stealth, lost link
 FACE_REFRESH_INTERVAL = 10.0        # mood and thought
 DETAIL_REFRESH_INTERVAL = 15.0      # clock, battery, names
@@ -2849,13 +2850,23 @@ def apply_remote_pet_action(action: str):
         return
 
 
+def luma_log_all():
+    """For half an hour after `touch state/luma_log_all`, everything Luma hears is logged."""
+    try:
+        return time.time() - (STATE_DIR / "luma_log_all").stat().st_mtime < 1800
+    except OSError:
+        return False
+
+
 LUMA_ANSWER_SECONDS = 10.0
 luma_answer = ("", "", 0.0)         # face, text, until
+luma_heard = ""                     # shown below the answer when something was not understood
 
 
-def luma_say(face, text, mood=None):
+def luma_say(face, text, mood=None, heard=""):
     """Shows an answer of Luma in a speech bubble."""
-    global luma_answer
+    global luma_answer, luma_heard
+    luma_heard = heard
     now = time.monotonic()
     luma_answer = (face, text, now + LUMA_ANSWER_SECONDS)
     if mood and LIFE_ENABLED:
@@ -2865,6 +2876,7 @@ def luma_say(face, text, mood=None):
 
 
 def luma_ask(question):
+    question, _, heard = question.partition("|")
     now = time.monotonic()
     items = visible_devices()
     primary = choose_primary(items)
@@ -2878,17 +2890,23 @@ def luma_ask(question):
         "fox": bool(primary and primary.is_beacon and primary.rssi >= -55),
     }
     face, text = luma_talk.answer(question, facts, mind.life.rng)
-    mood = {"praise": "happy", "love": "happy", "howl": "happy", "joke": "happy", "hello": "happy"}.get(question)
+    mood = {"praise": "happy", "boy": "happy", "play": "happy", "love": "happy", "howl": "happy", "joke": "happy", "hello": "happy"}.get(question)
     if question in ("praise", "love"):
         if LIFE_ENABLED:
             mind.life.attention(now)
         asyncio.create_task(esp_send("HAPTIC ATTENTION"))
-    luma_say(face, text, mood)
+    luma_say(face, text, mood, heard)
 
 
 LUMA_CONFIRM = {
     "lights on": ("happy", "Lights on!"), "lights off": ("sleepy", "Lights off."),
-    "stealth on": ("suspicious", "Stealth on. Shhh."), "stealth off": ("happy", "Stealth off. Here I am!"),
+    "stealth on": ("suspicious", "Stealth on. Shhh."), 
+    "refresh display": ("happy", "Fresh and clean!"),
+    "vu mode auto": ("hearing music", "Lights dance when there is music."),
+    "vu mode always": ("hearing music", "Lights always dance!"), "vu mode off": ("content", "No light dancing."),
+    "song matcher auto": ("listening", "I look for songs when there is music."),
+    "song matcher on": ("listening", "Song matcher on. I listen to everything."),
+    "song matcher off": ("content", "Song matcher off."),
     "attention": ("petted", "Hey! That is me!"), "wake up": ("startled", "I am awake!"),
     "calm down": ("content", "Okay. Deep breath."),
     "haptic feedback on": ("happy", "Buzzing on."), "haptic feedback off": ("content", "Buzzing off."),
@@ -2927,7 +2945,18 @@ def dispatch_luma_command(command: str, confidence: float = 0.0):
     if cmd == "display test":
         start_epaper_stress(300)
         return
+    if cmd == "stealth off":
+        # Anybody nearby could say it, so only the owner's remote or the handheld may end stealth.
+        luma_say("suspicious", "Shhh. Only a remote can end stealth.")
+        return
     luma_confirm(cmd)
+    if cmd == "refresh display":
+        force_epaper_refresh.set()
+        return
+    if cmd.startswith(("vu mode ", "song matcher ")):
+        kind = "VU|MODE" if cmd.startswith("vu") else "AUDIO|MATCHER"
+        remote_command_handler(None, f"{kind}|{cmd.split()[-1].upper()}".encode())
+        return
     if cmd == "gear vu on":
         GEAR_VU_ACTIVE=True
         ear_manager.manual_pose=False
@@ -3004,8 +3033,6 @@ def dispatch_luma_command(command: str, confidence: float = 0.0):
 
     if cmd == "stealth on":
         STEALTH = True; return
-    if cmd == "stealth off":
-        STEALTH = False; return
     if cmd == "attention":
         apply_remote_pet_action("ATTENTION"); return
     if cmd == "wake up":
@@ -4743,10 +4770,19 @@ def _screen_line(value, chars=21):
     return _pet_text(value, chars)
 
 
-def draw_answer(image, text):
+def draw_answer(image, text, heard=""):
     """Speech bubble next to the wolf, with the largest letters that fit."""
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((116, 21, 247, 119), 9, fill=255, outline=0, width=2)
+    bottom = 119
+    if heard:
+        bottom = 92
+        small = _load_font(10)
+        rows = textwrap.wrap("I heard: " + heard, 24)
+        if len(rows) > 2:
+            rows = [rows[0], rows[1][:21] + "..."]
+        for i, row in enumerate(rows):
+            draw.text((114, 95 + i * 12), row, font=small, fill=0)
+    draw.rounded_rectangle((116, 21, 247, bottom), 9, fill=255, outline=0, width=2)
     draw.polygon(((117, 60), (106, 69), (117, 74)), fill=255)
     draw.line(((117, 60), (106, 69), (117, 74)), fill=0, width=2)
     for size in (24, 20, 17, 15, 13, 11, 9):
@@ -4761,14 +4797,14 @@ def draw_answer(image, text):
                 row = longer
         rows.append(row)
         step = size + 3
-        if len(rows) * step <= 90 and max(draw.textlength(r, font=font) for r in rows) <= 118:
+        if len(rows) * step <= bottom - 29 and max(draw.textlength(r, font=font) for r in rows) <= 118:
             break
     else:                               # a very long name: cut it
         for i, row in enumerate(rows):
             while draw.textlength(row, font=font) > 118:
                 row = row[:-1]
             rows[i] = row
-    top = 70 - len(rows) * step / 2
+    top = (21 + bottom) / 2 - len(rows) * step / 2
     for i, row in enumerate(rows):
         draw.text((182 - draw.textlength(row, font=font) / 2, top + i * step), row, font=font, fill=0)
     return font, rows
@@ -4830,7 +4866,7 @@ def build_screen():
         _draw_ears_icon(draw, 84, 101, True)
 
     if answering:
-        draw_answer(image, answer_text)
+        draw_answer(image, answer_text, luma_heard)
         return image
 
     # ------------------------------------------------------------------
@@ -4988,7 +5024,7 @@ epaper = epaper_panel.EpaperPanel(lambda: EPD(), restore_i2s_clk)
 def epaper_show(image, clean=False):
     if not EPAPER_AVAILABLE:
         return ""
-    kind = epaper.show(image, time.monotonic(), clean)
+    kind = epaper.show(image, clean)
     if kind:
         _export_epaper_frame(image)
         LOGGER.info("[EPD] %s refresh (%d quick, %d pixels since cleaning)",
@@ -5141,9 +5177,8 @@ async def display_task():
                 force_epaper_refresh.clear()
 
             if forced or soon or plan.due(now, signatures):
-                clean = forced or epaper.needs_cleaning(now)
                 async with epaper_lock:
-                    kind = await asyncio.to_thread(lambda: epaper_show(build_screen(), clean))
+                    kind = await asyncio.to_thread(lambda: epaper_show(build_screen(), clean=forced))
                 plan.done(time.monotonic(), signatures, bool(kind))
 
         except Exception as e:
@@ -5747,6 +5782,7 @@ async def main():
                 lambda command, confidence: loop.call_soon_threadsafe(dispatch_luma_command, command, confidence),
                 wake_callback=lambda: loop.call_soon_threadsafe(dispatch_luma_wake),
                 min_confidence=LUMA_MIN_CONFIDENCE,
+                log_all=luma_log_all,
             )
             luma_voice.start()
         except Exception as e:

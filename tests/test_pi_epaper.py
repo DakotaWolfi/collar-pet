@@ -165,20 +165,12 @@ class Epaper(unittest.TestCase):
         self.assertEqual(driven(), (number(b) ^ number(c)) | (number(c) ^ number(d)))
         self.assertEqual(wrong_pixels(ManufacturerEPD().getbuffer(d)), 0)
 
-    def test_cleaning_depends_on_changed_pixels(self):
-        import epaper_panel
-        p = epaper_panel.EpaperPanel(lambda: self.EPD())
-        a, b = list(self.screens())[:2]
-        p.show(a, 0)
-        self.assertFalse(p.needs_cleaning(99999))                     # nothing changed: never
-        now = 0
-        while not p.needs_cleaning(now):
-            now += 20
-            p.show(b if p.quick_count % 2 == 0 else a, now)
-        print(f"a new face every 20 s: cleaned after {now / 60:.0f} minutes, {p.quick_count} quick refreshes")
-        self.assertGreaterEqual(now, epaper_panel.CLEAN_MIN_SECONDS)
-        self.assertEqual(p.show(a, now, clean=True), "full")
-        self.assertEqual((p.changed_pixels, p.fresh), (0, 0))
+    def test_full_refresh_only_at_start_and_on_request(self):
+        pictures = list(self.screens())
+        kinds = [self.cp.epaper_show(pictures[i % len(pictures)]) for i in range(200)]
+        self.assertEqual((kinds[0], kinds.count("full")), ("full", 1))
+        self.assertEqual(self.cp.epaper_show(pictures[0], clean=True), "full")
+        self.assertEqual((self.cp.epaper.changed_pixels, self.cp.epaper.fresh), (0, 0))
 
     def test_stress_without_full_refresh(self):
         import epaper_stress
@@ -193,7 +185,6 @@ class Epaper(unittest.TestCase):
         final = epaper_stress.check_picture(300, 300.0, 0, lambda size: self.cp._load_font(size, True))
         self.assertEqual(wrong_pixels(ManufacturerEPD().getbuffer(final)), 0)
         self.assertEqual(self.cp.epaper.fresh, 0)
-        self.assertFalse(self.cp.epaper.needs_cleaning(clock[0] + 60))      # stays to be judged
 
     def test_older_runtime_can_use_the_new_driver(self):
         epd = self.EPD()

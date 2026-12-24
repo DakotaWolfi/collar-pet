@@ -1,4 +1,4 @@
-"""What Luma answers. Pure text, no hardware: collarpet.py hands in the facts.
+"""What Luma answers. She is a girl. Pure text, no hardware: collarpet.py hands in the facts.
 
 answer(question, facts, rng) returns (face, text). The face is a name from wolf_face.FACES.
 """
@@ -11,13 +11,15 @@ QUESTIONS = {
     "battery": ("how is your battery", "battery", "are you hungry"),
     "friends": ("who is here", "who is there", "who is near", "any friends"),
     "song": ("what song is this", "what is playing", "what music is this"),
-    "praise": ("good boy", "good girl", "good wolf", "well done", "you are cute"),
+    "praise": ("good girl", "good wolf", "well done", "you are cute"),
+    "boy": ("good boy",),
     "love": ("i love you", "love you"),
     "howl": ("howl", "can you howl"),
     "joke": ("tell me a joke", "joke"),
     "hello": ("hello", "good morning"),
     "thanks": ("thank you", "thanks"),
     "night": ("good night",),
+    "play": ("how can i play with you", "can i play with you", "play with me", "what can we play"),
     "help": ("help", "what can you do", "what can i say"),
 }
 
@@ -89,6 +91,8 @@ def answer(question, facts, rng):
         return "listening", "I do not know this one."
     if question == "praise":
         return "petted", pick(("Yes! I am! Wag wag!", "Say it again!", "Best human!"))
+    if question == "boy":
+        return "smug", "Good GIRL, please! But thank you."
     if question == "love":
         return "in love", pick(("I love you too!", "Forever yours. Awoo!"))
     if question == "howl":
@@ -101,6 +105,8 @@ def answer(question, facts, rng):
         return "happy", pick(("Any time!", "You are welcome. Treat?"))
     if question == "night":
         return "sleep", "Good night. I keep watch."
+    if question == "play":
+        return "happy", pick(("Say howl! Or tell me I am a good wolf.", "Ask me for a joke. Or poke me with a remote!"))
     if question == "help":
         return "curious", "Ask: how do you feel, who is here, what song is this, tell me a joke"
     if question == "status":
@@ -109,4 +115,4 @@ def answer(question, facts, rng):
         return facts.get("mood", "idle"), text + (f"{len(friends)} friends near." if friends else "Nobody near.")
     if question == "on or off":
         return "confused", "On or off? Say it again."
-    return "confused", pick(("Huh? Say that again?", "I did not get that."))
+    return "confused", "I didn't understand that."

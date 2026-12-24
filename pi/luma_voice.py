@@ -25,8 +25,9 @@ class LumaVoice:
 
     WAKE = "luma"
     TOPICS = ("feel", "feeling", "name", "time", "battery", "song", "music", "playing", "joke", "friends")
+    FILLERS = ("please", "the", "and", "can", "you", "a", "to", "my", "your", "now")   # ignored in commands
     BEFORE_WAKE = ("hey", "happy", "okay", "oh", "[unk]")     # "hey" is often heard as "happy"
-    WAKE_CONFIDENCE = 0.58          # at the start of a sentence
+    WAKE_CONFIDENCE = 0.65          # at the start of a sentence
     WAKE_CONFIDENCE_INSIDE = 0.9    # in the middle, and only with something to do after it
     SWITCH_CONFIDENCE = 0.77        # "on" and "off" sound alike
 
@@ -42,7 +43,7 @@ class LumaVoice:
         can do not what with for at will my your me no yes so but if there here about just know like
         think want time good get go see come make take one two all out up down over then them because
         now some would could should really maybe never home water light yesterday later tomorrow cable
-        side left right something eat empty only people day night""".split())
+        side left right something eat empty only people day night please""".split())
 
     # Canonical commands understood by CollarPet.
     COMMANDS = (
@@ -54,7 +55,10 @@ class LumaVoice:
         "attention", "wake up", "calm down", "status",
         "haptic feedback on", "haptic feedback off",
         "ears react on", "ears react off", "ears music on", "ears music off",
-        "connect tail", "connect ears", "connect gear", "display test",
+        "connect tail", "connect ears", "connect gear",
+        "display test", "refresh display",
+        "vu mode auto", "vu mode always", "vu mode off",
+        "song matcher auto", "song matcher on", "song matcher off",
         "gear vu on", "gear vu off",
     )
 
@@ -103,14 +107,29 @@ class LumaVoice:
         "vu gear off": "gear vu off",
         "music gear on": "gear vu on",
         "music gear off": "gear vu off",
+
+        "stealth mode": "stealth on",
+        "stealth mode on": "stealth on",
+        "stealth mode off": "stealth off",
+        "display refresh": "refresh display",
+        "refresh screen": "refresh display",
+        "clean display": "refresh display",
+        "clean screen": "refresh display",
+        # "view" sounds the same as "VU".
+        **{f"{vu} {said}": f"vu mode {mode}" for vu in ("vu", "view", "vu mode", "view mode", "vu meter")
+           for said, mode in (("auto", "auto"), ("automatic", "auto"), ("always", "always"),
+                              ("always on", "always"), ("on", "always"), ("off", "off"))},
+        **{f"{name} {mode}": f"song matcher {mode}" for mode in ("auto", "on", "off")
+           for name in ("song matching", "song detection", "song recognition", "music matcher")},
     }
 
-    def __init__(self, model_path, callback, wake_callback=None, min_confidence=0.55, log=None):
+    def __init__(self, model_path, callback, wake_callback=None, min_confidence=0.55, log=None, log_all=None):
         self.model_path = Path(model_path)
         self.callback = callback
         self.wake_callback = wake_callback
         self.min_confidence = float(min_confidence)
         self.log = log or print
+        self.log_all = log_all or (lambda: False)     # also log what was not meant for Luma
 
         self._q = queue.Queue(maxsize=48)
         self._stop = threading.Event()
@@ -125,6 +144,8 @@ class LumaVoice:
         self.command_window_until = 0.0
         self._filter = None
         self._tail = None
+        self._switch = ""             # "lights", while waiting for a clear "on" or "off"
+        self._may_ask = False
         self.dropped_chunks = 0
 
     def start(self):
@@ -193,9 +214,12 @@ class LumaVoice:
 
     def _canonical_command(self, text):
         t = self._norm(text)
-        if t in self.COMMANDS:
-            return t
-        return self.ALIASES.get(t)
+        for t in (t, " ".join(w for w in t.split() if w not in self.FILLERS)):
+            if t in self.COMMANDS:
+                return t
+            if t in self.ALIASES:
+                return self.ALIASES[t]
+        return None
 
     def _match(self, words):
         """(command, confidence) for the words after the wake word, or (None, confidence)."""
@@ -236,7 +260,7 @@ class LumaVoice:
             command, sure = self._match(rest)
             at_start = all(w in self.BEFORE_WAKE for w, _ in words[:i])
             if at_start and confidence >= self.WAKE_CONFIDENCE:
-                if command is None and sum(c >= 0.7 for w, c in rest if w != "[unk]") >= 2:
+                if command is None and any(c >= 0.7 for w, c in rest if w != "[unk]"):
                     command = "ask huh"
                 return True, command, sure or confidence
             if confidence >= self.WAKE_CONFIDENCE_INSIDE and command:
@@ -244,7 +268,7 @@ class LumaVoice:
             return False, None, confidence
         if window_open:
             command, sure = self._match(words)
-            return False, command, sure
+            return False, command or "ask huh", sure
         return False, None, 0.0
 
     def grammar(self):
@@ -252,7 +276,7 @@ class LumaVoice:
         for questions in luma_talk.QUESTIONS.values():
             phrases.update(questions)
         return sorted({self.WAKE, "hey " + self.WAKE, "okay " + self.WAKE, "[unk]", *phrases,
-                       *(f"{self.WAKE} {p}" for p in phrases), *self.SOUND_ALIKES, *self.COMMON_WORDS})
+                       *(f"{self.WAKE} {p}" for p in phrases), *(f"{p} please" for p in self.COMMANDS), *self.SOUND_ALIKES, *self.COMMON_WORDS})
 
     def _open_command_window(self):
         now = time.monotonic()
@@ -273,16 +297,30 @@ class LumaVoice:
         wake, command, confidence = self.interpret(words, window_open)
         self.last_text = " ".join(w for w, _ in words)
         self.last_confidence = confidence
-        if wake or window_open:             # other talk nearby is not written to the log
+        if command == "ask on or off":
+            self._switch = " ".join(w for w, _ in words if w not in (self.WAKE, "[unk]", "on", "off"))
+        elif window_open and self._switch and words[-1][0] in ("on", "off") and command == "ask huh":
+            command = self._canonical_command(f"{self._switch} {words[-1][0]}") or command
+        if wake or window_open or self.log_all():       # other talk nearby is not written to the log
             heard = " ".join(f"{w}({c:.0%})" for w, c in words)
             self.log(f"[LUMA] heard {heard} -> {command or ('wake' if wake else 'nothing')}")
         if wake:
             self._open_command_window()
+            self._may_ask = True
+        if command == "ask huh":
+            # Once per call, and then there is time to repeat it without the name.
+            # More often would turn a noisy room into an endless conversation.
+            if not self._may_ask:
+                return
+            self._may_ask = False
+            self.command_window_until = now + self.COMMAND_WINDOW_SECONDS
+            command = "ask huh|" + " ".join("..." if w == "[unk]" else w for w, _ in words if w != self.WAKE)
         if command is None or now - self.last_command_time < 0.6:
             return
         self.last_command_time = now
-        if command not in ("ask on or off", "ask huh"):
+        if command != "ask on or off" and not command.startswith("ask huh"):
             self.command_window_until = 0.0
+            self._switch = ""
         self.callback(command, confidence)
 
     def _worker(self):

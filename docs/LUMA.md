@@ -1,6 +1,6 @@
 # Luma, the voice of the collar
 
-Say "Luma" and then the sentence, with or without a short pause. The collar buzzes when it hears its name and listens for six seconds. The answer appears in a speech bubble.
+Say "Luma" and then the sentence, with or without a short pause. The collar buzzes when it hears her name, and she listens for six seconds. The answer appears in a speech bubble.
 
 Questions:
 
@@ -10,15 +10,16 @@ Questions:
 - how is your battery / are you hungry
 - who is here / any friends
 - what song is this
-- good boy / good girl / good wolf / well done / you are cute
+- good girl / good wolf / well done / you are cute (she is a girl, and says so)
 - I love you
 - howl
 - tell me a joke
+- how can I play with you
 - hello / good morning / good night / thank you
 - status
 - help
 
-Commands: lights on/off, stealth on/off, attention, wake up, calm down, haptic feedback on/off, tail happy/home/shy, ears perk/relax/left/right/twitch/wiggle/tilt/center/listen/stop, ears react on/off, ears music on/off, gear vu on/off, connect tail/ears/gear, display test.
+Commands: lights on/off, stealth on (only a remote or the handheld can end it, because anybody nearby could say it), VU mode auto/always/off, song matcher auto/on/off, refresh display, attention, wake up, calm down, haptic feedback on/off, tail happy/home/shy, ears perk/relax/left/right/twitch/wiggle/tilt/center/listen/stop, ears react on/off, ears music on/off, gear vu on/off, connect tail/ears/gear, display test.
 
 ## How it listens
 
@@ -29,13 +30,15 @@ Measured on the collar's Pi with two computer voices, half of the sentences with
 | | woken by "Luma" | understood | woken by something else |
 |---|---|---|---|
 | old list | 61 of 72 | not counted | 29 of 72 |
-| new list | 71 of 72 | 68 of 72 | 0 of 72 |
-| new list, slower speech that was not used for tuning | 60 of 72 | 60 of 72 | 3 of 72 |
+| new list | 71 of 72 | 67 of 72 | 1 of 72 |
+| commands added in 9.13.0 | 51 of 56 | 48 of 56 | |
+| slower speech that was not used for tuning (9.12.0) | 60 of 72 | 60 of 72 | 3 of 72 |
 
 These are clean computer voices. Real voices in a loud hall will do worse.
 
 - The name counts at the start of a sentence, or in the middle if it is very clear and a command follows.
 - "On" and "off" sound alike. When unsure, Luma asks.
-- Sentences without the name are not written to the log.
+- When she does not understand, she says so once and shows the words she heard. For six more seconds she listens without the name.
+- Sentences without the name are not written to the log. To see them for half an hour: `touch ~/collarpet/state/luma_log_all`
 
 To add a question, extend `QUESTIONS` and `answer()` in `pi/luma_talk.py`. The words must exist in the model; Vosk prints a warning otherwise.

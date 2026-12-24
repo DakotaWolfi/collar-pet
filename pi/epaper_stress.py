@@ -3,7 +3,7 @@
 Start it while collarpet.py is running, without root:
     echo 300 > ~/collarpet/state/epaper_stress      (seconds)
 or say "Luma, display test". Afterwards a half white, half black picture stays for a minute,
-because old pictures are easiest to see there. The panel is not cleaned for 15 minutes.
+because old pictures are easiest to see there.
 """
 import random
 import time
@@ -75,7 +75,7 @@ def run(panel, seconds, font, stopped=lambda: False, interval=1.0, hold=60.0, cl
     before = panel.changed_pixels
     while not stopped() and clock() - start < seconds:
         begin = clock()
-        kind = panel.show(picture(count, font, seconds - (begin - start)), begin)
+        kind = panel.show(picture(count, font, seconds - (begin - start)))
         slowest = max(slowest, clock() - begin)
         full += kind == "full"
         count += 1
@@ -84,12 +84,11 @@ def run(panel, seconds, font, stopped=lambda: False, interval=1.0, hold=60.0, cl
     pixels = panel.changed_pixels - before
     if not stopped():
         final = check_picture(count, took, full, font)
-        full += panel.show(final, clock()) == "full"
+        full += panel.show(final) == "full"
         sleep(1.0)
         panel.settle()
         until = clock() + hold
         while clock() < until and not stopped():
             sleep(0.25)
-    panel.last_clean = clock()                  # leave everything as it is, so that it can be judged
     return {"pictures": count, "seconds": round(took, 1), "full_refreshes": full,
             "slowest_refresh": round(slowest, 2), "changed_pixels": pixels, "aborted": bool(stopped())}

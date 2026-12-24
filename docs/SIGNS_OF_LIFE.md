@@ -26,10 +26,10 @@ Every picture goes through `pi/epaper_panel.py`, which remembers what each pixel
 
 - A quick refresh only drives the pixels that differ between the new and the *previous* picture in the controller. Up to 9.10.1 the previous picture was never updated, so old lines stayed visible.
 - One quick push is sometimes a little weak. Pixels that just changed are therefore driven a second time together with the next refresh, without flashing.
-- A full, flashing refresh cleans the panel after about 60 000 changed pixels, at most every 15 minutes, and once per hour if anything changed.
+- A full, flashing refresh happens only at the start, for the shutdown and reboot screens, after a display error, and on request: "Luma, refresh display" or from a remote.
 - Petting, greetings, songs and stealth are shown after two seconds, a new mood or thought after ten, everything else after fifteen. The activity (resting, active) never causes a refresh. An identical picture is not sent.
 - A mood lasts at least eight seconds, except for real events such as petting or a fox.
 
-Stress test: say "Luma, display test", or write the number of seconds into `~/collarpet/state/epaper_stress`. Another picture appears every second for five minutes, never with a full refresh. At the end a half white, half black picture stays for a minute; old pictures would be visible there. The panel is not cleaned for 15 minutes. The result is in `logs/collarpet.log`.
+Stress test: say "Luma, display test", or write the number of seconds into `~/collarpet/state/epaper_stress`. Another picture appears every second for five minutes, never with a full refresh. At the end a half white, half black picture stays for a minute; old pictures would be visible there. On 2026-12-24 the real panel showed 300 pictures in 300 seconds and had almost no ghosts. The result is in `logs/collarpet.log`.
 
 `MIC!` in the top line means that the microphone delivers nothing at all, usually a loose wire. Luma cannot hear then.

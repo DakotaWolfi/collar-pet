@@ -5,17 +5,14 @@ It remembers what each pixel shows, so it can decide what the panel needs:
   - quick refresh: only changed pixels are driven, without flashing
   - second push: pixels that changed in the last quick refresh are driven once more
     together with the next one. One push is often a little weak; that is the shadow.
-  - cleaning: a full, flashing refresh, only after enough pixels were changed
+  - cleaning: a full, flashing refresh. Only when the panel is in an unknown state (start,
+    error) or when somebody asks for it. 300 pictures in 300 seconds without any cleaning
+    left almost no ghosts on the real panel (2026-12-24).
 
 The controller drives a pixel when its "previous" and "new" memories differ. For the
 second push the driver therefore reports the opposite as the previous value.
 """
-import math
 import threading
-
-CLEAN_PIXELS = 60_000           # changed pixels until cleaning is worth it (a new face: about 2000)
-CLEAN_MIN_SECONDS = 15 * 60     # not more often than this ...
-CLEAN_MAX_SECONDS = 60 * 60     # ... but once per hour if anything was changed
 
 
 class EpaperPanel:
@@ -28,14 +25,8 @@ class EpaperPanel:
         self.fresh = 0              # pixels that were driven only once so far
         self.changed_pixels = 0     # since the last cleaning
         self.quick_count = 0
-        self.last_clean = -math.inf
 
-    def needs_cleaning(self, now):
-        age = now - self.last_clean
-        return bool(self.changed_pixels) and (
-            age >= CLEAN_MAX_SECONDS or (self.changed_pixels >= CLEAN_PIXELS and age >= CLEAN_MIN_SECONDS))
-
-    def show(self, image, now, clean=False):
+    def show(self, image, clean=False):
         """Returns "full", "quick", or "" when the panel already shows this picture."""
         with self.lock:
             driver = self.driver_factory()
@@ -52,7 +43,6 @@ class EpaperPanel:
                 if full:
                     driver.displayPartBaseImage(data)
                     self.fresh = self.changed_pixels = self.quick_count = 0
-                    self.last_clean = now
                 else:
                     changed = new ^ old
                     again = fresh & ~changed
