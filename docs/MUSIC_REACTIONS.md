@@ -186,4 +186,6 @@ The Auto theme follows the mood: happy is Rainbow, annoyed and fox found are Fir
 
 To add a theme, extend the list in the same order in three places: `VUPalette` and `vuColor()` in the ESP32 firmware, `VU_PALETTES` in the remote firmware, and `VU_PALETTES` in `pi/collarpet.py`. The tests check that the lists match.
 
-Music detection is simple: loud speech can also count as music. If the VU meter shows up too often, switch the mode to Off or Always by hand.
+Music is recognised by its notes (`pi/music_detect.py`): tones that hold their pitch for about a quarter of a second, again and again. How loud it is does not matter. Voices glide and noise has no pitch, so talking and crowds do not count. It takes about two seconds to start and six seconds without notes (or 2.5 seconds of silence) to stop. Pure drums without any melody are not recognised, and a noisy fan can count as music for some seconds after it is switched on. For both, set the mode to Always or Off by hand.
+
+To tune it, watch `music_notes` in `state/status.json`: music starts at 2.6 and is kept above 1.9.

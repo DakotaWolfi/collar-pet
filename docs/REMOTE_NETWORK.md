@@ -49,7 +49,7 @@ The radio belongs to the ESP32, so the remotes stay connected. They show `BRAIN 
 ## Setup
 
 1. Set **USB CDC On Boot: Enabled** for the collar, then flash `esp32/collarpet_esp32`.
-2. Copy `pi/collarpet.py`, `pi/lora_link.py`, `pi/music_feel.py`, `pi/pet_life.py`, `pi/wolf_face.py`, `pi/epaper_panel.py`, `pi/luma_voice.py`, `pi/luma_talk.py`, `pi/epaper_stress.py`, `pi/epaper_driver_v2.py` **and** `pi/epaper_driver_v4.py` to the Orange Pi and restart the runtime.
+2. Copy `pi/collarpet.py`, `pi/lora_link.py`, `pi/music_feel.py`, `pi/music_detect.py`, `pi/pet_life.py`, `pi/wolf_face.py`, `pi/epaper_panel.py`, `pi/luma_voice.py`, `pi/luma_talk.py`, `pi/epaper_stress.py`, `pi/epaper_driver_v2.py` **and** `pi/epaper_driver_v4.py` to the Orange Pi and restart the runtime.
 3. Create a private key on the computer you flash from: `python tools/make_lora_key.py`
 4. Flash the collar again and flash every remote with `remote/collarpet_remote`.
 

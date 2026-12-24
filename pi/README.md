@@ -12,6 +12,7 @@ This folder contains the latest synced Orange Pi runtime source from the `temp r
 - `lora_link.py` (required by `collarpet.py`, copy both to the Orange Pi)
 - `music_feel.py` (required by `collarpet.py`: how tail and ears move to music)
 - `luma_voice.py`, `luma_talk.py` (what Luma hears and answers, see `docs/LUMA.md`)
+- `music_detect.py` (required by `collarpet.py`: hears whether there is music)
 - `epaper_stress.py` (required by `collarpet.py`: stress test of the display)
 - `epaper_panel.py` (required by `collarpet.py`: owns the e-paper and knows every pixel)
 - `wolf_face.py` (required by `collarpet.py`: draws the wolf from movable parts)

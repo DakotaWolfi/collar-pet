@@ -274,6 +274,66 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         play(noise, 40)
         self.assertFalse(cp.audio.mic_silent or cp.mic_check.crackles(now[0]))
 
+    @unittest.skipIf(load_numpy() is None, "needs numpy")
+    def test_quiet_music_is_heard_and_noise_is_not(self):
+        np, cp = load_numpy(), self.cp
+        n, rate = cp.AUDIO_CHUNK_FRAMES, cp.AUDIO_RATE
+        rng = np.random.default_rng(3)
+        clock = [7000.0]
+        t = np.arange(8 * rate) / rate
+
+        def melody():
+            out = np.zeros(t.size)
+            for i in range(20):                 # a note every 0.4 s
+                at = int(i * 0.4 * rate)
+                own = t[:int(0.4 * rate)]
+                for semitone in (0, 4, 7):
+                    hz = 440 * 2 ** ((rng.integers(12) + semitone) / 12)
+                    out[at:at + own.size] += sum(np.sin(2 * np.pi * hz * k * own) / k for k in (1, 2, 3))
+            return out
+
+        def glide():                            # like a voice: the pitch never stands still
+            phase = 2 * np.pi * np.cumsum(160 + 50 * np.sin(2 * np.pi * 1.7 * t)) / rate
+            return sum(np.sin(k * phase) / k for k in range(1, 12))
+
+        def play(sound, dbfs):
+            """Share of the time that counted as music."""
+            if sound.any():
+                sound = sound / np.sqrt(np.mean(sound ** 2)) * 10 ** (dbfs / 20)
+            sound = sound + rng.normal(0, 7e-4, sound.size)
+            heard = []
+            for i in range(sound.size // n):
+                clock[0] += n / rate
+                stereo = np.zeros((n, 2))
+                stereo[:, 0] = sound[i * n:(i + 1) * n]
+                with mock.patch.object(cp.time, "monotonic", return_value=clock[0]), mock.patch("builtins.print"), \
+                        mock.patch.object(cp, "log_event"):
+                    cp._process_audio_chunk((stereo * 2 ** 31).astype("<i4").tobytes())
+                    cp._update_music_state(clock[0])
+                heard.append(cp.audio.music)
+            return sum(heard) / len(heard)
+
+        def fresh():
+            cp.music_detector.__init__(rate, n)
+            cp.audio.music = False
+        self.addCleanup(cp.audio.__init__)
+        self.addCleanup(fresh)
+        hum = sum(np.sin(2 * np.pi * hz * t) for hz in (200, 300, 1450))
+        for name, sound in (("voice", glide()), ("hum", hum), ("noise", rng.normal(0, 1, t.size))):
+            for dbfs in (-30, -46):
+                fresh()
+                self.assertEqual(play(sound, dbfs), 0, (name, dbfs))
+        for dbfs in (-30, -46):
+            fresh()
+            self.assertGreater(play(melody(), dbfs), 0.6, dbfs)
+
+        song = melody()
+        song[4 * rate:5 * rate] = 0             # one silent second changes nothing
+        self.assertEqual(play(song, -46), 1.0)
+        self.assertGreater(cp._song_audio_frames, 5.5 * rate)       # enough for the song matcher
+        play(np.zeros(4 * rate), 0)
+        self.assertFalse(cp.audio.music)
+
     def test_friend_returns_and_memory_file(self):
         cp = self.cp
         cp.mind.seen_devices.clear()

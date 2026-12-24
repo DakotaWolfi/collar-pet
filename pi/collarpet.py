@@ -74,6 +74,10 @@ import music_feel
 import epaper_panel
 import epaper_stress
 import luma_talk
+try:
+    import music_detect
+except ImportError:         # needs numpy, like all of the audio code
+    music_detect = None
 import pet_life
 import wolf_face
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -99,7 +103,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.14.1-alive"
+VERSION = "9.15.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -122,6 +126,7 @@ SONG_MIN_UNIQUE_HASHES = 5
 # a zero-filled ALSA stream normalizes into a perfectly repeatable synthetic
 # fingerprint and can "recognize" a song from literal silence.
 SONG_AUDIO_GATE_DBFS = float(os.environ.get("COLLARPET_SONG_GATE_DBFS", "-60.0"))
+SONG_PAUSE_SECONDS = 1.5          # songs have short silent moments
 
 # Real known-song hits on the current database are normally far above these.
 # New songs need a strong acquire score; an already locked song may be held
@@ -243,10 +248,6 @@ AUDIO_RATE = int(os.environ.get("COLLARPET_AUDIO_RATE", "48000"))
 AUDIO_CHANNELS = int(os.environ.get("COLLARPET_AUDIO_CHANNELS", "2"))
 AUDIO_FORMAT = "S32_LE"
 AUDIO_CHUNK_FRAMES = int(os.environ.get("COLLARPET_AUDIO_CHUNK_FRAMES", "1536"))
-AUDIO_MUSIC_ENTER_CONF = 0.52
-AUDIO_MUSIC_EXIT_CONF = 0.30
-AUDIO_MUSIC_ENTER_SECONDS = 0.8
-AUDIO_MUSIC_EXIT_SECONDS = 2.0
 AUDIO_VU_INTERVAL = 0.025       # one frame per 32 ms audio chunk, about 30 per second
 AUDIO_STALE_SECONDS = 1.0
 
@@ -978,6 +979,10 @@ def _song_worker_stop():
     _song_worker_process = None
 
 
+def song_audible(now):
+    return now - audio.last_heard <= SONG_PAUSE_SECONDS
+
+
 def _song_buffer_clear():
     global _song_audio_frames
     _song_audio_chunks.clear()
@@ -1051,7 +1056,7 @@ async def song_match_task():
 
                     if match:
                         audio_fresh = audio.available and audio.last_update and (now - audio.last_update <= AUDIO_STALE_SECONDS)
-                        audible = audio.dbfs >= SONG_AUDIO_GATE_DBFS
+                        audible = song_audible(now)
                         same_locked_song = (
                             audio.song_uuid == match["uuid"]
                             and audio.song_last_seen
@@ -1152,7 +1157,7 @@ async def song_match_task():
                             _song_episode_uuid = ""
 
         audio_fresh = audio.available and audio.last_update and (now - audio.last_update <= AUDIO_STALE_SECONDS)
-        audible = audio.dbfs >= SONG_AUDIO_GATE_DBFS
+        audible = song_audible(now)
         matcher_enabled = audio_matcher_active()
         if not matcher_enabled:
             confirmation.reset()
@@ -1197,6 +1202,8 @@ class AudioState:
     spectral_stability: float = 0.0
     level_variation_db: float = 0.0
     audio_class: str = "quiet"
+    music_notes: float = 0.0            # score of music_detect.py
+    last_heard: float = -math.inf       # last sound above the gate of the song matcher
     rhythmicity: float = 0.0
     spectral_flatness: float = 1.0
     spectral_flux: float = 0.0
@@ -3936,8 +3943,7 @@ _AUDIO_NOISE_HISTORY = max(32, int(round(3.0 * _AUDIO_HISTORY_HZ)))
 _audio_db_history = deque(maxlen=_AUDIO_NOISE_HISTORY)
 _audio_shape_history = deque(maxlen=_AUDIO_NOISE_HISTORY)
 _audio_prev_spectrum = None
-_audio_music_above_since = 0.0
-_audio_music_below_since = 0.0
+music_detector = music_detect.MusicDetector(AUDIO_RATE, AUDIO_CHUNK_FRAMES) if music_detect else None
 _audio_last_class = ""
 
 
@@ -4041,6 +4047,8 @@ def _process_audio_chunk(raw):
     level = _audio_norm_from_db(dbfs)
     peak_level = _audio_norm_from_db(peak_db, -50.0, -3.0)
 
+    music_detector.update(samples, dbfs)
+
     # FFT-derived texture. Music tends to be sustained and structured, while
     # silence is inactive and many noises are comparatively spectrally flat.
     n = min(1024, samples.size)
@@ -4134,14 +4142,14 @@ def _process_audio_chunk(raw):
     )
     sudden = peak_level > 0.82 and peak > max(0.035, rms * 4.5)
 
-    if dbfs < -58.0 or active < 0.05:
+    if music_detector.music:
+        audio_class = "music-like"
+    elif dbfs < -58.0 or active < 0.05:
         audio_class = "quiet"
     elif background_noise_conf >= 0.62 and background_noise_conf > music_conf:
         audio_class = "background"
     elif speech_like:
         audio_class = "speech/noise"
-    elif music_conf >= AUDIO_MUSIC_ENTER_CONF:
-        audio_class = "music-like"
     elif speech_conf >= 0.38:
         audio_class = "speech/noise"
     else:
@@ -4160,6 +4168,7 @@ def _process_audio_chunk(raw):
     audio.spectral_stability = spectral_stability
     audio.level_variation_db = level_variation_db
     audio.audio_class = audio_class
+    audio.music_notes = music_detector.score
     audio.rhythmicity = rhythmicity
     audio.spectral_flatness = flatness
     audio.spectral_flux = flux
@@ -4170,18 +4179,17 @@ def _process_audio_chunk(raw):
         print(
             f"[AUDIOCLASS] {audio_class} raw_music={music_raw_conf:.2f} "
             f"music={music_conf:.2f} bg={background_noise_conf:.2f} "
-            f"stable={spectral_stability:.2f} level_var={level_variation_db:.2f}dB"
+            f"stable={spectral_stability:.2f} level_var={level_variation_db:.2f}dB "
+            f"notes={music_detector.score:.1f} level={dbfs:.0f}dBFS"
         )
         _audio_last_class = audio_class
 
-    # Cheap realtime path: only buffer audio with meaningful absolute energy.
-    # Clear stale audio when capture is silent so an old song cannot linger in
-    # the rolling fingerprint window.
-    matcher_buffer_ok = (
-        AUDIO_MATCHER_MODE == "ON"
-        or (AUDIO_MATCHER_MODE == "AUTO" and audio_class == "music-like")
-    )
-    if matcher_buffer_ok and dbfs >= SONG_AUDIO_GATE_DBFS:
+    # Always keep the last seconds, so that a song can be looked up as soon as
+    # music is noticed. Only a real pause clears them, not every quiet moment.
+    now = time.monotonic()
+    if dbfs >= SONG_AUDIO_GATE_DBFS:
+        audio.last_heard = now
+    if AUDIO_MATCHER_MODE != "OFF" and song_audible(now):
         _song_buffer_add(samples)
     else:
         _song_buffer_clear()
@@ -4190,65 +4198,20 @@ def _process_audio_chunk(raw):
     audio.last_error = ""
 
 
-def _update_music_hysteresis(now):
-    global _audio_music_above_since, _audio_music_below_since
-
-    # Background/quiet is authoritative.  v9.5.7 could correctly label HVAC as
-    # background while audio.music remained latched True because the confidence
-    # never fell all the way below the numeric exit threshold.  Drop the latch
-    # immediately so AUTO VU and AUTO song matching follow the classifier.
-    if audio.audio_class in ("background", "quiet"):
-        _audio_music_above_since = 0.0
-        _audio_music_below_since = 0.0
-        if audio.music:
-            audio.music = False
-            log_event("audio_music", active=False, confidence=round(audio.music_confidence, 3), reason=audio.audio_class)
-            print(f"[MUSIC] ended ({audio.audio_class})")
+def _update_music_state(now):
+    """The detector decides; this tells the rest of the pet."""
+    if music_detector.music == audio.music:
         return
-
-    # Pure speech must never *start* music mode.  If music was already latched,
-    # require 1.5 s of continuous speech-like audio before dropping it; this
-    # keeps a short vocal-only passage inside real music from flickering VU off.
-    if audio.audio_class == "speech/noise":
-        _audio_music_above_since = 0.0
-        if not audio.music:
-            _audio_music_below_since = 0.0
-            return
-        if not _audio_music_below_since:
-            _audio_music_below_since = now
-        if now - _audio_music_below_since >= 1.5:
-            audio.music = False
-            _audio_music_below_since = 0.0
-            log_event("audio_music", active=False, confidence=round(audio.music_confidence, 3), reason="speech")
-            print("[MUSIC] ended (speech)")
-        return
-
-    if audio.music_confidence >= AUDIO_MUSIC_ENTER_CONF:
-        if not _audio_music_above_since:
-            _audio_music_above_since = now
-        _audio_music_below_since = 0.0
-        if not audio.music and now - _audio_music_above_since >= AUDIO_MUSIC_ENTER_SECONDS:
-            audio.music = True
-            mind.arousal = min(1.0, mind.arousal + 0.12)
-            mind.curiosity = min(1.0, mind.curiosity + 0.08)
-            mind.last_stimulus = now
-            log_event("audio_music", active=True, confidence=round(audio.music_confidence, 3))
-            print(f"[MUSIC] detected confidence={audio.music_confidence:.0%}")
-    elif audio.music_confidence <= AUDIO_MUSIC_EXIT_CONF:
-        if not _audio_music_below_since:
-            _audio_music_below_since = now
-        _audio_music_above_since = 0.0
-        if audio.music and now - _audio_music_below_since >= AUDIO_MUSIC_EXIT_SECONDS:
-            audio.music = False
-            _audio_music_below_since = 0.0
-            log_event("audio_music", active=False, confidence=round(audio.music_confidence, 3))
-            print("[MUSIC] ended")
+    audio.music = music_detector.music
+    if audio.music:
+        mind.arousal = min(1.0, mind.arousal + 0.12)
+        mind.curiosity = min(1.0, mind.curiosity + 0.08)
+        mind.last_stimulus = now
+        log_event("audio_music", active=True, notes=round(audio.music_notes, 1), dbfs=round(audio.dbfs, 1))
+        print(f"[MUSIC] detected notes={audio.music_notes:.1f} level={audio.dbfs:.0f}dBFS")
     else:
-        # Mid-band confidence is intentionally sticky only while already in music.
-        # It must not accumulate an enter timer.
-        _audio_music_above_since = 0.0
-        if not audio.music:
-            _audio_music_below_since = 0.0
+        log_event("audio_music", active=False, notes=round(audio.music_notes, 1), reason=music_detector.reason)
+        print(f"[MUSIC] ended ({music_detector.reason})")
 
 
 class VuMeter:
@@ -4340,7 +4303,7 @@ async def audio_task():
                 raw = await proc.stdout.readexactly(chunk_bytes)
                 _process_audio_chunk(raw)
                 now = time.monotonic()
-                _update_music_hysteresis(now)
+                _update_music_state(now)
 
                 if now - last_feel >= 0.12:
                     last_feel = now
@@ -5259,6 +5222,7 @@ def write_status_snapshot():
             "level": round(audio.level, 3),
             "peak": round(audio.peak_level, 3),
             "music": audio.music,
+            "music_notes": round(audio.music_notes, 1),
             "music_confidence": round(audio.music_confidence, 3),
             "music_raw_confidence": round(audio.music_raw_confidence, 3),
             "background_noise_confidence": round(audio.background_noise_confidence, 3),
