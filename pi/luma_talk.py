@@ -50,7 +50,18 @@ JOKES = (
     "There are 10 kinds of wolves: those who know binary, and those who don't.",
     "My bark is worse than my byte.",
     "I ate a clock once. It was time consuming.",
+    "Why do wolves love Wi-Fi? Strong pack-ets.",
+    "I chased my tail. It was a recursive function.",
+    "What do you call a wolf at a hacker camp? Aware wolf.",
+    "Why was the badge so tired? Too many LEDs last night.",
+    "My favourite protocol? Bark over IP.",
+    "There is no place like 127.0.0.1. Except your neck.",
+    "I do not have fleas. I have features.",
+    "Where do wolves store files? In the claw-d.",
+    "Knock knock. Race condition. Who is there?",
 )
+
+told = []       # every joke once before one comes again
 
 
 def answer(question, facts, rng):
@@ -101,7 +112,12 @@ def answer(question, facts, rng):
     if question == "howl":
         return "singing", pick(("AWOOOOO!", "Awoo! Awoo! AWOOOO!"))
     if question == "joke":
-        return "happy", pick(JOKES)
+        fresh = [joke for joke in JOKES if joke not in told] or list(JOKES)
+        joke = pick(fresh)
+        if len(fresh) == len(JOKES):
+            told.clear()
+        told.append(joke)
+        return "happy", joke
     if question == "hello":
         return "happy", pick(("Hello you!", "Hi! I missed you."))
     if question == "thanks":

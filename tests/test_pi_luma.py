@@ -163,6 +163,20 @@ class Answers(unittest.TestCase):
             self.assertLessEqual(len(rows) * (font.size + 3), 90, text)
         self.assertGreater(len(seen), 60)
 
+    def test_every_joke_before_a_repeat(self):
+        luma_talk.told.clear()
+        rng, count = random.Random(4), len(luma_talk.JOKES)
+        jokes = [luma_talk.answer("joke", FACTS, rng)[1] for _ in range(3 * count)]
+        for start in (0, count, 2 * count):
+            self.assertEqual(set(jokes[start:start + count]), set(luma_talk.JOKES))
+
+    def test_every_joke_fits(self):
+        for joke in luma_talk.JOKES:
+            image = self.cp.Image.new("1", (250, 122), 255)
+            font, rows = self.cp.draw_answer(image, joke)
+            self.assertGreaterEqual(font.size, 11, joke)            # still readable
+            self.assertEqual(" ".join(rows), joke)
+
     def test_inside_the_runtime(self):
         cp = self.cp
         with mock.patch.object(cp.asyncio, "create_task"), mock.patch.object(cp, "esp_send", mock.MagicMock()), \
