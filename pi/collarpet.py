@@ -103,7 +103,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.15.0-alive"
+VERSION = "9.16.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -4223,6 +4223,8 @@ class VuMeter:
     RANGE_DB = 14.0          # bar length: music moves about 6-12 dB between beats
     # Quieter than this never fills the bar, so silence stays dark.
     QUIETEST_TOP = {"LOW": -24.0, "NORMAL": -36.0, "HIGH": -48.0}
+    # Music that is known to be music may be fainter, like a phone on the table.
+    QUIETEST_MUSIC = {"LOW": -40.0, "NORMAL": -54.0, "HIGH": -60.0}
 
     def __init__(self):
         self.top = -36.0
@@ -4231,17 +4233,21 @@ class VuMeter:
         self.peak_until = 0.0
         self.last = None
 
-    def update(self, dbfs, now, sensitivity):
+    def update(self, dbfs, now, sensitivity, music=False, talking=False):
         dt = 0.0 if self.last is None else max(0.0, min(0.5, now - self.last))
         self.last = now
 
-        if dbfs > self.top:
+        if talking:
+            pass                # keep the scale of the music
+        elif dbfs > self.top:
             self.top += (dbfs - self.top) * min(1.0, dt * 8.0)
         else:
             self.top -= 3.0 * dt
-        self.top = max(self.top, self.QUIETEST_TOP[sensitivity])
+        self.top = max(self.top, (self.QUIETEST_MUSIC if music else self.QUIETEST_TOP)[sensitivity])
 
         target = max(0.0, min(1.0, 1.0 + (dbfs - self.top) / self.RANGE_DB))
+        if talking:             # the bar belongs to the music: breathe until the voice is gone
+            target = 0.35 + 0.12 * math.sin(now * 2.5)
         self.level = max(target, self.level - 2.5 * dt)
 
         if self.level >= self.peak:
@@ -4329,7 +4335,7 @@ async def audio_task():
                     mind.last_stimulus = now
 
                 vu_enabled=VU_MODE=="ALWAYS" or (VU_MODE=="AUTO" and audio.music)
-                vu_level,vu_peak=meter.update(audio.dbfs,now,VU_SENS)
+                vu_level,vu_peak=meter.update(audio.dbfs,now,VU_SENS,audio.music,audio.music and music_detector.talking)
                 if vu_enabled and now - last_vu_send >= AUDIO_VU_INTERVAL:
                     last_vu_send = now
                     await esp_send(
@@ -5223,6 +5229,8 @@ def write_status_snapshot():
             "peak": round(audio.peak_level, 3),
             "music": audio.music,
             "music_notes": round(audio.music_notes, 1),
+            "music_dbfs": round(music_detector.level, 1) if music_detector else None,
+            "talking_over_music": bool(audio.music and music_detector and music_detector.talking),
             "music_confidence": round(audio.music_confidence, 3),
             "music_raw_confidence": round(audio.music_raw_confidence, 3),
             "background_noise_confidence": round(audio.background_noise_confidence, 3),

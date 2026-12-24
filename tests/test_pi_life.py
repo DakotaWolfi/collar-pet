@@ -331,8 +331,32 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         song[4 * rate:5 * rate] = 0             # one silent second changes nothing
         self.assertEqual(play(song, -46), 1.0)
         self.assertGreater(cp._song_audio_frames, 5.5 * rate)       # enough for the song matcher
-        play(np.zeros(4 * rate), 0)
+
+        # Somebody talks over soft music: it stays music, and the talking is noticed.
+        fresh()
+        play(melody(), -50)
+        words = glide() * (np.sin(2 * np.pi * 0.7 * t) > -0.5)
+        together = melody() / 3 + words / np.sqrt(np.mean(words ** 2)) * 10
+        self.assertEqual(play(together, -32), 1.0)
+        self.assertTrue(cp.music_detector.talking)
+        play(np.zeros(8 * rate), 0)
+        play(np.zeros(8 * rate), 0)
         self.assertFalse(cp.audio.music)
+
+    def test_light_bar_shows_faint_music_and_not_the_voice(self):
+        meter, now = self.cp.VuMeter(), 0.0
+
+        def bars(dbfs, music, talking=False, seconds=12):
+            nonlocal now
+            out = []
+            for i in range(int(seconds * 30)):
+                now += 1 / 30
+                out.append(meter.update(dbfs + 6 * (i % 15 < 4), now, "NORMAL", music, talking)[0])
+            return out[-90:]
+        self.assertEqual(max(bars(-58, False)), 0)          # not music: stays dark
+        self.assertGreater(max(bars(-58, True)), 0.8)
+        self.assertLess(max(bars(-30, True, talking=True)), 0.5)
+        self.assertGreater(max(bars(-58, True, seconds=4)), 0.8)     # and the music is back
 
     def test_friend_returns_and_memory_file(self):
         cp = self.cp

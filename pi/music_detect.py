@@ -24,7 +24,10 @@ class MusicDetector:
     ENTER_SECONDS = 1.0
     LEAVE_SECONDS = 6.0         # a break or a solo voice does not end the music
     SILENCE_SECONDS = 2.5
-    QUIET_DBFS = -58.0
+    QUIET_DBFS = -64.0          # soft music from a phone across the table is at -60
+    VOICE_DB = 10.0             # somebody talks over the music: this much louder, with fewer notes
+    VOICE_SECONDS = 1.5         # after a word the notes need a moment to show again
+    VOICE_LONGEST = 20.0        # then the music has to prove itself in spite of the voice
 
     def __init__(self, rate=48000, hop=1536):
         self.dt = hop / rate
@@ -43,6 +46,13 @@ class MusicDetector:
         self.score = 0.0
         self.above = self.below = self.silent = 0.0
         self.reason = ""
+        self.levels = deque(maxlen=max(1, round(10.0 / self.dt)))
+        self.level = -60.0          # loudness without the voices on top
+        self.talking = False        # right now something louder covers the music
+        self.since_voice = self.since_notes = 1e9
+        self.talked = 1e9
+        self.usual = 0.0            # notes at the same time without a voice
+        self.voices = deque(maxlen=max(1, round(0.7 / self.dt)))
 
     def update(self, samples, dbfs):
         """One chunk of sound. Returns True while there is music."""
@@ -65,9 +75,28 @@ class MusicDetector:
         self.fresh.append(int((notes & (self.run == self.note) & (self.missed == 0)).sum()))
         self.score = sum(self.steady) / self.steady.maxlen
 
+        self.levels.append(dbfs)
+        self.level = float(np.percentile(self.levels, 35))
+        # A voice covers many of the notes. When the music itself gets louder, they stay.
+        voice = dbfs > self.level + self.VOICE_DB and self.steady[-1] < max(self.ENTER, 0.75 * self.usual)
+        if not self.talking:
+            self.usual += (self.steady[-1] - self.usual) * (self.dt / 4.0)
+        self.since_voice = 0.0 if voice else self.since_voice + self.dt
+        self.voices.append(voice)           # a drum is loud too, but short
+        if sum(self.voices) >= 0.35 * self.voices.maxlen:
+            self.talked = 0.0
+        else:
+            self.talked += self.dt
+        self.talking = self.talked < 0.7    # also between the words
+        self.since_notes = 0.0 if self.score >= self.STAY else self.since_notes + self.dt
+        covered = self.since_voice < self.VOICE_SECONDS and self.since_notes < self.VOICE_LONGEST
+
         self.silent = self.silent + self.dt if dbfs < self.QUIET_DBFS else 0.0
         self.above = self.above + self.dt if self.score >= self.ENTER and self._keeps_changing() else 0.0
-        self.below = self.below + self.dt if self.score < self.STAY else 0.0
+        if self.score >= self.STAY:
+            self.below = 0.0
+        elif not covered:
+            self.below += self.dt
         if self.music:
             if self.silent >= self.SILENCE_SECONDS or self.below >= self.LEAVE_SECONDS:
                 self.reason = "silence" if self.silent >= self.SILENCE_SECONDS else "no notes"
