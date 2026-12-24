@@ -1,7 +1,7 @@
 """The Print Pet (receipt printer at the event) as a friend of the collar.
 
 Pure logic without hardware access. Both pets only broadcast two bytes each, they never
-connect. The other half is print_station/friend.py in the pt35 repository.
+connect. The other half is print_station/friend.py in the Print-Pet repository.
 """
 import math
 import random
