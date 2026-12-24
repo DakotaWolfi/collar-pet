@@ -156,6 +156,12 @@ class PetLife:
         else:
             self._react("social", "friend is back", f"Hi again, {name}!", now, GREETING_SECONDS)
 
+    def friend(self, mood, reason, words, now):
+        """The Print Pet arrived or has news. Being petted is more important."""
+        if self.reacting(now)[0]:
+            return
+        self._react(mood, reason, words, now, GREETING_SECONDS)
+
     def talk(self, mood, now, seconds):
         """The mood of an answer. The words are on the answer screen."""
         self.reaction = (mood, "talking", now + seconds)

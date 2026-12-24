@@ -22,9 +22,10 @@ def packed(device, adv):
 
 
 class Broker:
-    def __init__(self, scanner_factory, client_factory, beacon, beacon_allowed=lambda: BEACON_FLAG.exists() or Path('/run/collarpet-beacon-trial.enabled').exists()):
+    def __init__(self, scanner_factory, client_factory, beacon, beacon_allowed=lambda: BEACON_FLAG.exists() or Path('/run/collarpet-beacon-trial.enabled').exists(), friend=None):
         self.scanner_factory, self.client_factory = scanner_factory, client_factory
         self.beacon, self.beacon_allowed = beacon, beacon_allowed
+        self.friend, self.friend_user, self.friend_fault = friend, None, ''
         self.lock = asyncio.Lock()
         self.sessions = set()
         self.subscribers = set()
@@ -107,11 +108,38 @@ class Broker:
                 self.beacon.close()
                 raise
 
+    async def set_friend(self, session, payload):
+        """Broadcast the mood for the Print Pet. A fault here affects nothing else."""
+        if self.friend is None or not self.beacon_allowed():
+            raise RuntimeError('Friend broadcast is not enabled')
+        if self.friend_fault:
+            raise RuntimeError('Friend fault latched: ' + self.friend_fault)
+        if not self.friend.active:
+            await self.stop_scan()
+            try:
+                await self.bounded(self.friend.start())
+            except Exception as exc:
+                self.friend_fault = str(exc)
+                self.friend.close()
+                raise
+            finally:
+                await self.resume_scan()
+        self.friend.change(payload)
+        self.friend_user = session
+
+    def forget_friend(self, session):
+        """The runtime is gone: say "not here" instead of repeating the last mood."""
+        if self.friend_user is session:
+            self.friend_user = None
+            if self.friend.active:
+                self.friend.change(bytes([1, 0xFF]))
+
     def status(self):
         return {'scanner_running':self.scanning, 'scan_subscribers':len(self.subscribers),
                 'connections':len(self.owners), 'beacon_requested':bool(self.beacon_users),
                 'beacon_allowed':self.beacon_allowed(), 'beacon_active':self.beacon.active,
-                'scan_fault':self.scan_fault, 'beacon_fault':self.beacon_fault, 'gatt_fault':self.gatt_fault}
+                'scan_fault':self.scan_fault, 'beacon_fault':self.beacon_fault, 'gatt_fault':self.gatt_fault,
+                'friend_active':bool(self.friend and self.friend.active), 'friend_fault':self.friend_fault}
 
     def disconnected(self, session, client):
         if session.client is client:
@@ -158,6 +186,12 @@ class Broker:
                 (self.beacon_users.add if op == 'beacon_acquire' else self.beacon_users.discard)(session)
                 await self.reconcile_beacon()
                 return self.status()
+            if op == 'friend':
+                payload = bytes.fromhex(req['data'])
+                if len(payload) != 2:
+                    raise ValueError('Friend data must be two bytes')
+                await self.set_friend(session, payload)
+                return True
             if op == 'connect':
                 address = str(req['address']).lower()
                 if session.client:
@@ -216,6 +250,7 @@ class Broker:
         async with self.lock:
             self.subscribers.discard(session)
             self.beacon_users.discard(session)
+            self.forget_friend(session)
             try:
                 await self.disconnect(session)
             except Exception:
@@ -304,9 +339,9 @@ class Session:
 
 async def main():
     from bleak import BleakScanner, BleakClient
-    from beacon_backend import Beacon
+    from beacon_backend import Beacon, FriendBeacon
     # Match hci0 used by the beacon on the known single-controller CollarPet.
-    broker = Broker(lambda **kw: BleakScanner(adapter='hci0', **kw), BleakClient, Beacon())
+    broker = Broker(lambda **kw: BleakScanner(adapter='hci0', **kw), BleakClient, Beacon(), friend=FriendBeacon())
     path = Path(SOCKET)
     path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     import fcntl
@@ -330,6 +365,7 @@ async def main():
     while broker.sessions and loop.time()<deadline:
         await asyncio.sleep(.05)
     broker.beacon.close()
+    broker.friend.close()
 
 
 if __name__ == '__main__':

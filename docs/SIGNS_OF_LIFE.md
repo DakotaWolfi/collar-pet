@@ -33,3 +33,11 @@ Every picture goes through `pi/epaper_panel.py`, which remembers what each pixel
 Stress test: say "Luma, display test", or write the number of seconds into `~/collarpet/state/epaper_stress`. Another picture appears every second for five minutes, never with a full refresh. At the end a half white, half black picture stays for a minute; old pictures would be visible there. On 2026-12-24 the real panel showed 300 pictures in 300 seconds and had almost no ghosts. The result is in `logs/collarpet.log`.
 
 `MIC!` in the top line means that the microphone delivers nothing at all, usually a loose wire. Luma cannot hear then.
+
+## The Print Pet is a friend
+
+The [Print Pet](https://github.com/DakotaWolfi/pt35/tree/main/print_station), the receipt printer at the event, sends its state over Bluetooth (`print_station/friend.py`). The collar greets it, and notices when it prints or runs out of paper (`pi/print_friend.py`). Petting is more important, and in stealth the collar does not react.
+
+In return the collar broadcasts its mood, so the LEDs of the Print Pet can show it. In stealth it broadcasts "not here". This needs the Bluetooth broker from this repository: `sudo bash pi/services/install-print-friend.sh` installs it, checks it and puts the old one back if something is wrong. The beacon for the PT35 is separate and unchanged.
+
+`print_pet` in `state/status.json` shows what the collar sees.

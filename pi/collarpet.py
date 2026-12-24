@@ -79,6 +79,7 @@ try:
 except ImportError:         # needs numpy, like all of the audio code
     music_detect = None
 import pet_life
+import print_friend
 import wolf_face
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from iledcolor_collar import IledColorPanel
@@ -103,7 +104,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.16.0-alive"
+VERSION = "9.17.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -1489,6 +1490,7 @@ world = WorldState()
 audio = AudioState(device=AUDIO_DEVICE)
 audio_feel = {"state": "CALM", "level": 0.0}   # from music_feel.py, about 8 times per second
 audio_feel_hits = 0
+print_pet = print_friend.PrintFriend()
 neural = NeuralState()
 remote = RemoteMirrorState()
 remote_ble_device = None
@@ -2515,6 +2517,54 @@ def decode_ef28(payload: bytes):
     return dev_type, dev_id, flags, tx_power
 
 
+def meet_print_pet(data, rssi, now):
+    was_near = print_pet.near
+    news = print_pet.heard(data, rssi, now)
+    if print_pet.near and not was_near:
+        print(f"[FRIEND] Print Pet is here ({rssi} dBm, {print_pet.state})")
+        log_event("print_pet", near=True, state=print_pet.state)
+    if news and LIFE_ENABLED and not STEALTH:
+        mind.last_stimulus = now
+        mind.curiosity = min(1.0, mind.curiosity + 0.10)
+        mind.life.friend(*news, now)
+        print(f"[FRIEND] {news[2]}")
+
+
+async def print_friend_task():
+    """Tells the Print Pet the mood of the collar. Optional: without the newer
+    Bluetooth broker the collar still notices the Print Pet, just not the other way round."""
+    if not COLLARPET_SHARED_BLE:
+        return
+    from collarpet_ble_client import BrokerError, Channel
+    failures = 0
+    while not stop_event.is_set() and failures < 5:
+        channel = Channel()
+        sent = None
+        try:
+            await channel.open()
+            while not stop_event.is_set():
+                data = print_friend.broadcast(world.mood, STEALTH)
+                if data != sent:
+                    await channel.request("friend", data=data.hex())
+                    if sent is None:
+                        print("[FRIEND] broadcasting my mood")
+                    sent, failures = data, 0
+                # Moods may wait, stealth not.
+                for _ in range(20):
+                    await asyncio.sleep(0.5)
+                    if STEALTH != (sent[1] == print_friend.NOT_HERE):
+                        break
+        except (BrokerError, OSError, asyncio.TimeoutError) as e:
+            if "Unknown operation" in str(e):
+                print("[FRIEND] older Bluetooth broker: the Print Pet cannot see me")
+                return
+            failures += 1
+            LOGGER.warning("mood broadcast failed: %s", e)
+        finally:
+            await channel.close()
+        await asyncio.sleep(60.0)
+
+
 def ble_detection_callback(device, advertisement_data):
     global remote_ble_device
 
@@ -2544,6 +2594,11 @@ def ble_detection_callback(device, advertisement_data):
             remote.address = address
             remote.rssi = int(raw_rssi)
             remote.last_seen = time.monotonic()
+            return
+
+        friend_data = (getattr(advertisement_data, "service_data", None) or {}).get(print_friend.PRINT_UUID)
+        if friend_data is not None:
+            meet_print_pet(bytes(friend_data), raw_rssi, time.monotonic())
             return
 
         ble_env.observe(address, raw_rssi)
@@ -4490,6 +4545,7 @@ def update_neural(now, items, gps_speed):
 
 def update_world():
     now = time.monotonic()
+    print_pet.expire(now)
     items = visible_devices(now)
     primary = choose_primary(items)
 
@@ -5272,6 +5328,11 @@ def write_status_snapshot():
             "hdop": g.hdop,
             "altitude_m": g.altitude_m,
         },
+        "print_pet": {
+            "near": print_pet.near,
+            "state": print_pet.state or None,
+            "rssi": None if print_pet.rssi is None else round(print_pet.rssi, 1),
+        },
         "rf": {
             "visible_count": len(items),
             "primary": None if primary is None else {
@@ -5792,6 +5853,7 @@ async def main():
         asyncio.create_task(supervised("esp-rf-sync", esp_device_sync_task), name="esp-rf-sync"),
         asyncio.create_task(supervised("esp-state", esp_state_task), name="esp-state"),
         asyncio.create_task(supervised("ble", ble_task), name="ble"),
+        asyncio.create_task(supervised("print-friend", print_friend_task), name="print-friend"),
         asyncio.create_task(supervised("audio", audio_task), name="audio"),
         asyncio.create_task(supervised("song-match", song_match_task), name="song-match"),
         asyncio.create_task(supervised("remote-mirror", remote_mirror_task), name="remote-mirror"),
