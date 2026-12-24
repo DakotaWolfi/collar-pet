@@ -104,7 +104,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.17.0-alive"
+VERSION = "9.18.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -2543,17 +2543,14 @@ async def print_friend_task():
         try:
             await channel.open()
             while not stop_event.is_set():
-                data = print_friend.broadcast(world.mood, STEALTH)
+                metering = VU_MODE == "ALWAYS" or (VU_MODE == "AUTO" and audio.music)
+                data = print_friend.broadcast("music" if metering else world.mood, STEALTH)
                 if data != sent:
                     await channel.request("friend", data=data.hex())
                     if sent is None:
                         print("[FRIEND] broadcasting my mood")
                     sent, failures = data, 0
-                # Moods may wait, stealth not.
-                for _ in range(20):
-                    await asyncio.sleep(0.5)
-                    if STEALTH != (sent[1] == print_friend.NOT_HERE):
-                        break
+                await asyncio.sleep(1.0)        # its LEDs follow ours
         except (BrokerError, OSError, asyncio.TimeoutError) as e:
             if "Unknown operation" in str(e):
                 print("[FRIEND] older Bluetooth broker: the Print Pet cannot see me")

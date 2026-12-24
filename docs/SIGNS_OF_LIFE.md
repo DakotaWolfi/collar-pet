@@ -38,6 +38,6 @@ Stress test: say "Luma, display test", or write the number of seconds into `~/co
 
 The [Print Pet](https://github.com/DakotaWolfi/Print-Pet), the receipt printer at the event, sends its state over Bluetooth (`print_station/friend.py`). The collar greets it, and notices when it prints or runs out of paper (`pi/print_friend.py`). Petting is more important, and in stealth the collar does not react.
 
-In return the collar broadcasts its mood, so the LEDs of the Print Pet can show it. In stealth it broadcasts "not here". This needs the Bluetooth broker from this repository: `sudo bash pi/services/install-print-friend.sh` installs it, checks it and puts the old one back if something is wrong. The beacon for the PT35 is separate and unchanged.
+In return the collar broadcasts its mood, so the LEDs of the Print Pet can play the same animation (`print_station/collar_lights.py` there has the formulas of `90_LEDEngine.ino`; change both together). In stealth it broadcasts "not here". This needs the Bluetooth broker from this repository: `sudo bash pi/services/install-print-friend.sh` installs it, checks it and puts the old one back if something is wrong. The beacon for the PT35 is separate and unchanged.
 
 `print_pet` in `state/status.json` shows what the collar sees.

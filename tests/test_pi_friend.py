@@ -23,7 +23,7 @@ class Logic(unittest.TestCase):
         self.friend = print_friend.PrintFriend(random.Random(1))
 
     def test_every_line_fits_the_display(self):
-        pools = [print_friend.HELLO, print_friend.AGAIN] + [lines for _, lines in print_friend.REMARKS.values()]
+        pools = [print_friend.HELLO, print_friend.AGAIN] + [lines for _, lines in print_friend.CHAT] + [lines for _, lines in print_friend.REMARKS.values()]
         for line in [line for pool in pools for line in pool]:
             self.assertTrue(line.isascii())
             self.assertEqual(" ".join(pet_life.wrap(line)), line)
@@ -48,6 +48,14 @@ class Logic(unittest.TestCase):
         self.assertIsNone(f.heard(says("printing"), -60, 1310))     # a short walk is no new visit
         f.expire(3000)
         self.assertIn(f.heard(says("ready"), -60, 3000)[2], print_friend.AGAIN)
+
+    def test_chats_now_and_then(self):
+        f, chat = self.friend, [line for _, lines in print_friend.CHAT for line in lines]
+        f.heard(says("ready"), -60, 1000)
+        said = [(t, news[2]) for t in range(1001, 4600) if (news := f.heard(says("ready"), -60, t))]
+        self.assertTrue(12 <= len(said) <= 24, said)
+        self.assertLessEqual({words for _, words in said}, set(chat))
+        self.assertGreaterEqual(min(b[0] - a[0] for a, b in zip(said, said[1:])), 150)
 
     def test_hungry_friend_at_once(self):
         mood, _, words = self.friend.heard(says("paper_empty"), -60, 1000)

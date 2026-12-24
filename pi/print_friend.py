@@ -14,15 +14,20 @@ NOT_HERE = 0xFF
 # The order is part of the broadcast: new entries only at the end, in both repositories.
 STATES = ("ready", "busy", "printing", "printed", "paper_low", "paper_empty", "trouble")
 MOODS = ("idle", "content", "curious", "searching", "tracking", "happy", "social", "smug", "listening",
-         "sleep", "sleepy", "annoyed", "suspicious", "startled", "overwhelmed", "confused", "foxfound")
+         "sleep", "sleepy", "annoyed", "suspicious", "startled", "overwhelmed", "confused", "foxfound",
+         "music")               # not a mood: the light bar shows the level meter
 
 NEAR_RSSI, FAR_RSSI = -80, -88      # different limits, so that it does not flicker at the edge
 FORGET_SECONDS = 60.0
 HELLO_AGAIN_SECONDS = 600.0         # passing by does not count as a new visit every time
 REMARK_GAP = 60.0
+CHAT_SECONDS = (150.0, 300.0)       # a little talk now and then while we stay together
 
 HELLO = ("Print Pet! Hello!", "I smell fresh paper!", "Look, my printer friend!")
 AGAIN = ("Hi again, Print Pet!", "Back at the printer!")
+CHAT = (("happy", ("Same lights! We match!", "Best printer friend!", "Wag wag, Print Pet!")),
+        ("social", ("We blink together!", "Print Pet and me!")),
+        ("curious", ("What will it print?", "Sniff... warm paper.")))
 # state: (mood, lines). Also said when it changes while we are here.
 REMARKS = {
     "printing": ("curious", ("My friend is munching paper!", "Brrrt! It prints!")),
@@ -50,6 +55,7 @@ class PrintFriend:
         self.visited = False
         self.last_remark = -math.inf
         self.said_state = ""
+        self.next_chat = math.inf
 
     def heard(self, data, rssi, now):
         """One broadcast. Returns (mood, reason, words) when the collar should react, else None."""
@@ -72,7 +78,9 @@ class PrintFriend:
             if self.state in ("paper_low", "paper_empty", "trouble"):
                 mood, lines = REMARKS[self.state]
         elif self.state == self.said_state:
-            return None
+            if self.state != "ready" or now < self.next_chat:
+                return None
+            mood, lines = self.rng.choice(CHAT)
         elif self.state not in REMARKS:
             self.said_state = self.state            # nothing to say, but news may follow
             return None
@@ -82,6 +90,7 @@ class PrintFriend:
             mood, lines = REMARKS[self.state]
             self.said_state = self.state
         self.last_remark = now
+        self.next_chat = now + self.rng.uniform(*CHAT_SECONDS)
         return mood, "print pet", self.rng.choice(lines)
 
     def expire(self, now):
