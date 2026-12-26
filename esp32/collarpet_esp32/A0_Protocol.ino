@@ -269,6 +269,7 @@ void processPiCommand(String line, Stream *source) {
       else if (h == "DOUBLE" || h == "FOX") hapticPlay(1, 1);
       else if (h == "ATTENTION") hapticAttentionBuzz(false);
       else if (h == "WAKE") hapticAttentionBuzz(true);
+      else if (h == "PURR") hapticPurr();
       else if (h == "STOP") hapticStop();
     }
   }

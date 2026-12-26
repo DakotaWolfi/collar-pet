@@ -32,6 +32,16 @@ void hapticPlay(uint8_t effect1, uint8_t effect2 = 0) {
   i2cWrite8(ADDR_DRV2605, 0x0C, 0x01);
 }
 
+// A soft purr of about half a second: short weak buzzes with pauses of 40 ms.
+// The Pi repeats it as long as the scritches go on.
+void hapticPurr() {
+  if (!drv2605OK || stealth || millis() - lastHapticMs < 450) return;
+  lastHapticMs = millis();
+  static const uint8_t PURR[8] = {50, 0x80 | 4, 50, 0x80 | 4, 50, 0, 0, 0};   // 50 = buzz at 40 %
+  for (uint8_t i = 0; i < 8; ++i) i2cWrite8(ADDR_DRV2605, 0x04 + i, PURR[i]);
+  i2cWrite8(ADDR_DRV2605, 0x0C, 0x01);
+}
+
 void hapticStop() {
   if (drv2605OK) i2cWrite8(ADDR_DRV2605, 0x0C, 0x00);
 }

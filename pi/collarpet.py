@@ -108,7 +108,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.21.0-alive"
+VERSION = "9.22.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -2926,7 +2926,10 @@ def feel_touch(kind, now, strength):
     mind.curiosity = min(1.0, mind.curiosity + 0.10)
     if LIFE_ENABLED and (mind.life.booped(now) if kind == "BOOP" else mind.life.petted(now, kind == "SCRITCH")):
         epaper_soon.set()
-    # No buzz: it would shake the sensor that felt the touch.
+    # It purrs while it gets scritches, but not when it had enough. No buzz for pats and
+    # boops: the sensor is deaf for knocks for a moment after each buzz.
+    if kind == "SCRITCH" and now >= mind.life.pet_break:
+        asyncio.create_task(esp_send("HAPTIC PURR"))
 
 
 def luma_log_all():

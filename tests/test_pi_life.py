@@ -237,7 +237,27 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         for words in pet_life.BOOPS + pet_life.BOOP_SPAM + pet_life.SCRITCHES + pet_life.LOVES_PETTING + pet_life.TOO_MUCH:
             self.assertEqual(" ".join(pet_life.wrap(words)), words)
 
-    def test_the_esp32_reports_touches(self):
+    async def test_it_purrs_only_for_scritches(self):
+        cp, sent = self.cp, []
+
+        async def send(line):
+            sent.append(line)
+        cp.mind.life.calm()
+        cp.mind.life.pet_break = 0.0
+        self.addCleanup(setattr, cp, "STEALTH", cp.STEALTH)
+        with mock.patch.object(cp, "esp_send", send):
+            for kind, stealth in (("PAT", False), ("BOOP", False), ("SCRITCH", True), ("SCRITCH", False)):
+                cp.STEALTH = stealth
+                cp.feel_touch(kind, 1000.0, 1.0)
+                await cp.asyncio.sleep(0)
+                self.assertEqual(sent, ["HAPTIC PURR"] if (kind, stealth) == ("SCRITCH", False) else [])
+            for i in range(200):
+                cp.feel_touch("SCRITCH", 1001.0 + i * 0.1, 1.0)
+            await cp.asyncio.sleep(0)
+            self.assertLess(len(sent), 32)          # too much petting: no more purring
+        cp.mind.life.pet_break = 0.0
+
+    async def test_the_esp32_reports_touches(self):
         cp = self.cp
         for kind, reason in (("BOOP", "booped"), ("SCRITCH", "getting scritches"), ("PAT", "being petted")):
             cp.mind.life.calm()

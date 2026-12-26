@@ -66,6 +66,9 @@ int main(int argc, char **argv) {
   c = play(6, [](float t) { return knock(t, 3, 3.0f) + knock(t, 3.3f, 3.0f); }); check("pats are no boops", c.pats == 1 && c.boops == 0, c);
   auto rub = [](float hz, float g) { return [=](float t) { return t > 2 && t < 5 ? g * sinf(PI2 * hz * t) : 0.0f; }; };
   c = play(7, rub(4, 1.0f), false, SIDE); check("scritch", c.scritches >= 3 && c.scritches <= 5 && !c.pats && !c.boops, c);
+  auto purr = [=](float t) { return rub(4, 1.0f)(t) + 0.8f * sinf(PI2 * 180.0f * t); };
+  c = play(7, purr, true, SIDE); check("scritch while it purrs", c.scritches >= 3 && c.scritches <= 5 && !c.pats && !c.boops, c);
+  c = play(7, [](float t) { return 1.5f * sinf(PI2 * 180.0f * t); }, true, SIDE); check("the purr alone is nothing", !c.scritches && !c.knocks && !c.boops, c);
   c = play(7, rub(1, 0.6f), false, SIDE); check("swaying is no scritch", c.scritches == 0 && !c.boops, c);
   c = play(7, rub(4, 1.0f)); check("shaking up and down is no scritch", c.scritches == 0, c);
   return failed != 0;

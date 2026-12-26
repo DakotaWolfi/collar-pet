@@ -48,7 +48,8 @@ class Detector {
 
   enum Result : uint8_t { NOTHING, KNOCK, PAT, BOOP, SCRITCH };
 
-  // One sample in g. `ignore` while the collar shakes itself with the buzzer.
+  // One sample in g. `ignore` while the collar shakes itself with the buzzer: no
+  // knocks then. Scritches still count, they are fifty times slower than a buzz.
   Result add(float x, float y, float z, bool ignore = false) {
     if (!ready_) { gx_ = x; gy_ = y; gz_ = z; ready_ = true; }
     const float slow = 1.0f / (0.4f * RATE_HZ);
@@ -57,12 +58,11 @@ class Detector {
     const float dx = x - gx_, dy = y - gy_, dz = z - gz_;
     const float move = sqrtf(dx * dx + dy * dy + dz * dz);
     tick(sinceKnock_); tick(sincePat_); tick(sinceScritch_); tick(sinceSwing_); tick(boopAge_);
-    if (ignore) { active_ = false; count = 0; calm_ = 1.0f; swingCount_ = 0; boopG_ = 0; return NOTHING; }
-
     if (scritch(dx, dy, dz)) {
       count = 0; boopG_ = 0;
-      if (ms(sinceScritch_) >= repeatMs) { sinceScritch_ = 0; strength = swingPeak_; return SCRITCH; }
+      if (ms(sinceScritch_) >= repeatMs) { sinceScritch_ = 0; strength = swingPeak_; active_ = false; return SCRITCH; }
     }
+    if (ignore) { active_ = false; count = 0; calm_ = 1.0f; boopG_ = 0; return NOTHING; }
     if (count && ms(sinceKnock_) > gapMaxMs) count = 0;
 
     if (boopG_ > 0 && ms(boopAge_) >= boopWaitMs) {
@@ -112,10 +112,10 @@ class Detector {
   // Counts swings to alternating sides. True while there are enough of them.
   bool scritch(float dx, float dy, float dz) {
     const float smooth = 1.0f / (0.012f * RATE_HZ);
-    sy_ += (dy - sy_) * smooth;
+    sx_ += (dx - sx_) * smooth; sy_ += (dy - sy_) * smooth; sz_ += (dz - sz_) * smooth;
     const float window = 1.0f / (0.3f * RATE_HZ);
-    ey_ += (dy * dy - ey_) * window;
-    eo_ += (dx * dx + dz * dz - eo_) * window;
+    ey_ += (sy_ * sy_ - ey_) * window;
+    eo_ += (sx_ * sx_ + sz_ * sz_ - eo_) * window;
     if (ms(sinceSwing_) > swingMaxMs) { swingCount_ = 0; swingPeak_ = 0; }
     const int way = sy_ > swingG ? 1 : sy_ < -swingG ? -1 : 0;
     if (fabsf(sy_) > swingPeak_) swingPeak_ = fabsf(sy_);
@@ -129,7 +129,7 @@ class Detector {
 
   bool ready_ = false, active_ = false;
   float gx_ = 0, gy_ = 0, gz_ = 1, ux_ = 0, uy_ = 0, uz_ = 1, calm_ = 1.0f;
-  float all_ = 0, up_ = 0, side_ = 0, boopG_ = 0, sy_ = 0, ey_ = 0, eo_ = 0, swingPeak_ = 0;
+  float all_ = 0, up_ = 0, side_ = 0, boopG_ = 0, sx_ = 0, sy_ = 0, sz_ = 0, ey_ = 0, eo_ = 0, swingPeak_ = 0;
   int age_ = 0, loud_ = 0, sinceKnock_ = 1000000, sincePat_ = 1000000, sinceScritch_ = 1000000;
   int sinceSwing_ = 1000000, swingCount_ = 0, way_ = 0, boopAge_ = 0;
 };
