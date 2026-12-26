@@ -108,6 +108,7 @@ void loop() {
 
   uint32_t now = millis();
   servicePPG(now);
+  servicePats(now);
   serviceBattery(now);
   if (now-lastBatteryReport >= BATTERY_REPORT_MS) {
     lastBatteryReport=now;sendBatteryTelemetry();

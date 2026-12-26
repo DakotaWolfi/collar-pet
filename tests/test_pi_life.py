@@ -203,6 +203,72 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         cp.display_signatures()
         self.assertEqual((cp.world.mood, cp.world.thought), ("sleepy", ""))
 
+    def test_petting_levels(self):
+        pet = self.cp.pet_life.PetLife()
+        now = 1000.0
+        self.assertTrue(pet.petted(now))
+        words = pet.event_thought[0]
+        self.assertFalse(pet.petted(now + 1))           # the same words, only longer
+        self.assertEqual(pet.event_thought[0], words)
+        shown = []
+        while now < 1040 and "too much petting" not in shown:
+            now += 0.6
+            if pet.petted(now):
+                shown.append(pet.reacting(now)[1])
+        self.assertEqual(shown, ["loves petting", "too much petting"])
+        self.assertEqual(pet.reacting(now)[0], "overwhelmed")
+        self.assertFalse(pet.petted(now + 5))           # it needs a break
+        self.assertEqual(pet.reacting(now + 6)[1], "too much petting")
+        self.assertTrue(pet.petted(now + 25))           # and then it wants more
+        self.assertEqual(pet.reacting(now + 25), ("happy", "being petted"))
+        self.assertLessEqual(pet.attention_count, 5)    # endless petting is no shortcut to the bond
+
+    def test_boops_and_scritches(self):
+        pet = self.cp.pet_life.PetLife()
+        self.assertTrue(pet.booped(1000))
+        self.assertEqual(pet.reacting(1001), ("startled", "booped"))
+        self.assertFalse(pet.booped(1002))
+        self.assertEqual(pet.attention_count, 0)
+        self.assertTrue(pet.petted(1003, scritch=True))
+        self.assertEqual(pet.reacting(1004), ("happy", "getting scritches"))
+        shown = [pet.reacting(1100 + i)[1] for i in range(12) if pet.booped(1100 + i)]
+        self.assertEqual(shown, ["booped", "too many boops"])
+        self.assertTrue(pet.booped(1125))
+        for words in pet_life.BOOPS + pet_life.BOOP_SPAM + pet_life.SCRITCHES + pet_life.LOVES_PETTING + pet_life.TOO_MUCH:
+            self.assertEqual(" ".join(pet_life.wrap(words)), words)
+
+    def test_the_esp32_reports_touches(self):
+        cp = self.cp
+        for kind, reason in (("BOOP", "booped"), ("SCRITCH", "getting scritches"), ("PAT", "being petted")):
+            cp.mind.life.calm()
+            cp.parse_esp_line(f"EVENT {kind} 1.85")
+            self.assertEqual(cp.mind.life.reacting(cp.time.monotonic())[1], reason)
+
+    def test_a_pat_shows_the_happy_face_at_once(self):
+        """The first refresh showed the old face, because the mood changed a moment later."""
+        cp, faces = self.cp, []
+        cp.world.mood = "suspicious"
+
+        def show(image, clean=False):
+            faces.append((cp.world.mood, cp.world.reason))
+            if len(faces) == 1:
+                cp.feel_touch("PAT", cp.time.monotonic(), 3.0)
+            else:
+                cp.stop_event.set()
+            return "quick"
+
+        async def run():
+            with mock.patch.object(cp, "EPAPER_AVAILABLE", True), mock.patch.object(cp, "epaper_show", show), \
+                    mock.patch.object(cp, "build_screen", lambda: None), mock.patch.object(cp, "epaper_lock", cp.asyncio.Lock()), \
+                    mock.patch.object(cp, "epaper_soon", cp.asyncio.Event()), mock.patch.object(cp, "stop_event", cp.asyncio.Event()), \
+                    mock.patch.object(cp, "force_epaper_refresh", cp.asyncio.Event()), \
+                    mock.patch.object(cp, "epaper_terminal_lock", cp.asyncio.Event()):
+                await cp.asyncio.wait_for(cp.display_task(), 5)
+        started = cp.time.monotonic()
+        cp.asyncio.run(run())
+        self.assertEqual(faces[1], ("happy", "being petted"))
+        self.assertLess(cp.time.monotonic() - started, 1.5)
+
     def test_the_network_keeps_its_opinion(self):
         cp = self.cp
         cp.neural.available, cp.neural.confidence = True, 0.8

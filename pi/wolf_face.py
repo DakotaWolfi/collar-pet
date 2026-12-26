@@ -335,7 +335,7 @@ FACES = {
     "hearing music": Face(ear_left=-5, ear_right=10, eyes="joy", smile=0.8, tilt=4, symbol="note"),
     "wink": Face(wink=True, smile=0.6, smirk=0.8, brow_left=12, brow_right=-6),
 }
-REASONS = {"being petted": "petted", "old friend": "in love", "knows this song": "singing",
+REASONS = {"being petted": "petted", "old friend": "in love", "knows this song": "singing", "howling": "singing", "loves petting": "in love", "getting scritches": "petted",
            "hearing music": "hearing music"}
 
 

@@ -46,6 +46,10 @@ void processPiCommand(String line, Stream *source) {
   line.trim();
   if (!line.length()) return;
 
+  if (source == &Serial && line.startsWith("PATLOG")) {   // for tuning, see 40_IMU.ino
+    patLogUntilMs = millis() + constrain(line.substring(6).toInt(), 0, 600) * 1000UL;
+    return;
+  }
   if (line.startsWith("HELLO PI")) usePiLink(source);
   if (source != piLink) return;
 

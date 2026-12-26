@@ -54,6 +54,71 @@ bool beginBMI160(uint8_t addr) {
   return true;
 }
 
+// ---------------- Pats ----------------
+// No interrupt pin is connected, and none is needed: the MPU6500 collects 500
+// samples per second in its own 512 byte memory, which is enough for 170 ms.
+// The loop fetches them in batches, so LEDs and LoRa cannot make it miss a pat.
+
+static constexpr uint32_t KNOCK_READ_MS = 12;
+static constexpr uint32_t HAPTIC_QUIET_MS = 1500;   // the collar shakes itself
+cppat::Detector patDetector;
+float slowX = 0, slowY = 0, slowZ = 1;              // smoothed, for the older motion code
+uint32_t patLogUntilMs = 0;                         // "PATLOG <seconds>" on USB: raw samples
+uint32_t knockLostCount = 0;
+
+void knockFifoReset(uint8_t addr) {
+  i2cWrite8(addr, 0x6A, 0x00);
+  i2cWrite8(addr, 0x6A, 0x04);  // empty it
+  i2cWrite8(addr, 0x6A, 0x40);  // and go
+}
+
+void servicePats(uint32_t now) {
+  static uint32_t lastRead = 0;
+  if (!imuOK || imuType != IMU_MPU6500 || now - lastRead < KNOCK_READ_MS) return;
+  lastRead = now;
+
+  uint8_t c[2];
+  if (!i2cRead(imuAddr, 0x72, c, 2)) return;
+  int bytes = ((c[0] & 0x1F) << 8) | c[1];
+  if (bytes > 500) {             // full: the samples no longer start at byte 0
+    knockFifoReset(imuAddr);
+    knockLostCount++;
+    if (patLogUntilMs) Serial.println("[RAW] LOST");
+    return;
+  }
+  const bool raw = patLogUntilMs && (int32_t)(patLogUntilMs - now) > 0;
+  if (!raw) patLogUntilMs = 0;
+  const bool shaking = drv2605OK && lastHapticMs != 0 && now - lastHapticMs < HAPTIC_QUIET_MS;
+
+  uint8_t d[120];
+  for (int left = bytes / 6; left > 0;) {
+    const int n = min(left, 20);
+    if (!i2cRead(imuAddr, 0x74, d, n * 6)) { knockFifoReset(imuAddr); return; }
+    left -= n;
+    String line = raw ? (shaking ? "[RAW] B" : "[RAW] ") : "";
+    for (int i = 0; i < n; ++i) {
+      const uint8_t *p = d + i * 6;
+      const int16_t rx = (int16_t)((p[0] << 8) | p[1]), ry = (int16_t)((p[2] << 8) | p[3]), rz = (int16_t)((p[4] << 8) | p[5]);
+      const float x = rx / 4096.0f, y = ry / 4096.0f, z = rz / 4096.0f;
+      slowX += (x - slowX) * 0.42f; slowY += (y - slowY) * 0.42f; slowZ += (z - slowZ) * 0.42f;   // 44 Hz
+      if (raw) { line += rx; line += ','; line += ry; line += ','; line += rz; line += ';'; }
+      const auto found = patDetector.add(x, y, z, shaking);
+      if (found == cppat::Detector::NOTHING) continue;
+      static const char *const NAMES[] = {"", "knock", "PAT", "BOOP", "SCRITCH"};
+      const bool knock = found == cppat::Detector::KNOCK;
+      Serial.printf("[PAT] %s %.2fg (last knock %dms up=%.2f side=%.2f)\n", NAMES[found],
+                    knock ? patDetector.last.peak : patDetector.strength,
+                    patDetector.last.ms, patDetector.last.up, patDetector.last.side);
+      if (!knock) {
+        PiSerial.printf("EVENT %s %.2f\n", NAMES[found], patDetector.strength);
+        lastPiTxMs = now;
+        lastGestureEventMs = now;   // the same movement is not a JOLT or SHAKE too
+      }
+    }
+    if (raw) Serial.println(line);
+  }
+}
+
 bool beginMPU6500(uint8_t addr) {
   uint8_t id = 0;
   if (!i2cRead(addr, 0x75, &id, 1) || id != 0x70) return false;
@@ -63,8 +128,11 @@ bool beginMPU6500(uint8_t addr) {
   delay(20);
   i2cWrite8(addr, 0x1A, 0x03); // DLPF
   i2cWrite8(addr, 0x1B, 0x00); // gyro +/-250 dps
-  i2cWrite8(addr, 0x1C, 0x00); // accel +/-2 g
-  i2cWrite8(addr, 0x1D, 0x03); // accel DLPF
+  i2cWrite8(addr, 0x1C, 0x10); // accel +/-8 g, a pat is short but strong
+  i2cWrite8(addr, 0x1D, 0x01); // accel DLPF 184 Hz
+  i2cWrite8(addr, 0x19, 0x01); // 1 kHz / 2 = cppat::RATE_HZ
+  i2cWrite8(addr, 0x23, 0x08); // acceleration into the FIFO
+  knockFifoReset(addr);
   return true;
 }
 
@@ -109,9 +177,10 @@ bool imuReadRaw() {
     uint8_t d[14];
     if (!i2cRead(imuAddr, 0x3B, d, 14)) return false;
     auto be16 = [](uint8_t hi, uint8_t lo) -> int16_t { return (int16_t)(((uint16_t)hi << 8) | lo); };
-    ax = be16(d[0], d[1]) / 16384.0f;
-    ay = be16(d[2], d[3]) / 16384.0f;
-    az = be16(d[4], d[5]) / 16384.0f;
+    // Smoothed and limited like the +/-2 g reading that the thresholds were made for.
+    ax = clampf(slowX, -2.0f, 2.0f);
+    ay = clampf(slowY, -2.0f, 2.0f);
+    az = clampf(slowZ, -2.0f, 2.0f);
     gx = be16(d[8], d[9]) / 131.0f;
     gy = be16(d[10], d[11]) / 131.0f;
     gz = be16(d[12], d[13]) / 131.0f;

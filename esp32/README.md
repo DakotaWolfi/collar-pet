@@ -28,6 +28,7 @@ For signed remote commands, run `python tools/make_lora_key.py` once before flas
 | `B0_Telemetry_Battery.ino` | Telemetry and battery |
 | `B5_LoRa.ino` | LoRa node for the remotes |
 | `C0_MainLoop.ino` | `setup()` and `loop()` |
+| `collarpet_pat.h` | Detects pats, boops and scritches, testable on a PC |
 | `collarpet_lora.h` | LoRa protocol, identical to the copy in `remote/collarpet_remote/` |
 
 Wiring: [ESP32-S3 coprocessor](../docs/ESP32_COPROCESSOR.md#pin-map).

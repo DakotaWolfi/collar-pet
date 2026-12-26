@@ -55,6 +55,7 @@
     IMU <ax> <ay> <az> <gx> <gy> <gz> <motionScore> <moving>
     GPS <fix> <lat> <lon> <kmh> <sats> <hdop> <alt_m>
     PULSE <contact> <bpm> <quality> <ir> <red>
+    EVENT SHAKE|FIDGET|JOLT, EVENT PAT|BOOP|SCRITCH <strength in g>
     LORA_CMD <remote> <rssi> <command>
     LORA_STATUS <ok> <remotes> <weakest rssi> <private key> <airtime left %> <radio error>
 */
@@ -68,6 +69,7 @@
 #include <driver/gpio.h>
 #include <esp_sleep.h>
 #include "collarpet_lora.h"
+#include "collarpet_pat.h"
 
 #if !ARDUINO_USB_CDC_ON_BOOT
 #error "Set Tools > USB CDC On Boot > Enabled. Otherwise Serial drives GPIO 43/44, which are LoRa DIO1 and RESET."
@@ -168,7 +170,7 @@ static constexpr uint32_t GPS_BAUD = 9600;
 static constexpr uint32_t PI_BAUD = 115200;
 
 // One source of truth for every banner/READY/HELLO packet.
-static constexpr const char *FIRMWARE_VERSION = "2.8.2";
+static constexpr const char *FIRMWARE_VERSION = "2.10.0";
 static constexpr const char *FIRMWARE_NAME = "CollarPet ESP32-S3 Controller";
 
 static constexpr uint8_t ADDR_DRV2605 = 0x5A;
@@ -287,6 +289,10 @@ String lastPiCommand = "NONE";
 // because those helpers can emit EVENT messages to the Pi.
 uint32_t lastPiRxMs = 0;
 uint32_t lastPiTxMs = 0;
+
+// 50_Haptics.ino, needed earlier by the pats in 40_IMU.ino
+extern bool drv2605OK;
+extern uint32_t lastHapticMs;
 
 
 static inline float clampf(float v, float lo, float hi) {

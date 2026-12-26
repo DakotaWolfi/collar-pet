@@ -78,6 +78,10 @@ try:
     import music_detect
 except ImportError:         # needs numpy, like all of the audio code
     music_detect = None
+try:
+    import howl_detect
+except ImportError:          # no numpy
+    howl_detect = None
 import pet_life
 import print_friend
 import wolf_face
@@ -104,7 +108,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.18.1-alive"
+VERSION = "9.21.0-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -1204,6 +1208,7 @@ class AudioState:
     level_variation_db: float = 0.0
     audio_class: str = "quiet"
     music_notes: float = 0.0            # score of music_detect.py
+    howls: int = 0                      # heard since the start, howl_detect.py
     last_heard: float = -math.inf       # last sound above the gate of the song matcher
     rhythmicity: float = 0.0
     spectral_flatness: float = 1.0
@@ -2910,6 +2915,20 @@ def apply_remote_pet_action(action: str):
         return
 
 
+def feel_touch(kind, now, strength):
+    """PAT, SCRITCH or BOOP on the collar itself, from the ESP32."""
+    print(f"[TOUCH] {kind} {strength:.2f}g")
+    log_event("touch", touch=kind.lower(), strength=round(strength, 2))
+    mind.last_stimulus = now
+    if STEALTH:
+        return
+    mind.boredom = max(0.0, mind.boredom - 0.30)
+    mind.curiosity = min(1.0, mind.curiosity + 0.10)
+    if LIFE_ENABLED and (mind.life.booped(now) if kind == "BOOP" else mind.life.petted(now, kind == "SCRITCH")):
+        epaper_soon.set()
+    # No buzz: it would shake the sensor that felt the touch.
+
+
 def luma_log_all():
     """For half an hour after `touch state/luma_log_all`, everything Luma hears is logged."""
     try:
@@ -3663,6 +3682,9 @@ def parse_esp_line(line: str):
 
         if p[0] == "EVENT" and len(p) >= 2:
             gesture = p[1].upper()
+            if gesture in ("PAT", "SCRITCH", "BOOP"):
+                feel_touch(gesture, now, safe_float(p[2], 0.0) if len(p) > 2 else 0.0)
+                return
             if gesture in ("SHAKE", "FIDGET", "JOLT"):
                 esp.last_gesture = gesture
                 esp.last_gesture_time = now
@@ -3997,6 +4019,7 @@ _audio_db_history = deque(maxlen=_AUDIO_NOISE_HISTORY)
 _audio_shape_history = deque(maxlen=_AUDIO_NOISE_HISTORY)
 _audio_prev_spectrum = None
 music_detector = music_detect.MusicDetector(AUDIO_RATE, AUDIO_CHUNK_FRAMES) if music_detect else None
+howl_detector = howl_detect.HowlDetector(AUDIO_RATE, AUDIO_CHUNK_FRAMES) if howl_detect else None
 _audio_last_class = ""
 
 
@@ -4101,6 +4124,10 @@ def _process_audio_chunk(raw):
     peak_level = _audio_norm_from_db(peak_db, -50.0, -3.0)
 
     music_detector.update(samples, dbfs)
+    if howl_detector is not None and howl_detector.update(samples, dbfs, music_detector.music):
+        audio.howls += 1
+    if howl_detector is not None and howl_detector.missed:
+        print(f"[HOWL] not a howl: {howl_detector.missed} music={music_detector.music}")
 
     # FFT-derived texture. Music tends to be sustained and structured, while
     # silence is inactive and many noises are comparatively spectrally flat.
@@ -4267,6 +4294,24 @@ def _update_music_state(now):
         print(f"[MUSIC] ended ({music_detector.reason})")
 
 
+def hear_howl(now):
+    """Somebody howls: howl along."""
+    heard = howl_detector
+    print(f"[HOWL] heard: {heard.seconds:.1f}s so far, {heard.glide:.1f} semitones around {heard.hz:.0f}Hz, {audio.dbfs:.0f}dBFS")
+    log_event("howl", hz=round(heard.hz), glide=round(heard.glide, 1), dbfs=round(audio.dbfs, 1), music=audio.music)
+    if STEALTH or not LIFE_ENABLED:
+        return
+    mind.arousal = min(1.0, mind.arousal + 0.20)
+    mind.boredom = max(0.0, mind.boredom - 0.30)
+    mind.last_stimulus = now
+    if not mind.life.howl(now):
+        return
+    epaper_soon.set()
+    asyncio.create_task(esp_send("HAPTIC ATTENTION"))
+    if GEAR_MAIN_ENABLED and EARS_ENABLED and not getattr(ear_manager, "manual_pose", False):
+        ear_manager.submit("MOVE", "TWITCH")
+
+
 class VuMeter:
     """Turns loudness into a lively bar for the LED strip.
 
@@ -4360,8 +4405,11 @@ async def audio_task():
 
             while not stop_event.is_set():
                 raw = await proc.stdout.readexactly(chunk_bytes)
+                howls = audio.howls
                 _process_audio_chunk(raw)
                 now = time.monotonic()
+                if audio.howls != howls:
+                    hear_howl(now)
                 _update_music_state(now)
 
                 if now - last_feel >= 0.12:
@@ -5204,9 +5252,12 @@ async def display_task():
                 continue
 
             now = time.monotonic()
-            signatures = display_signatures()
             soon = epaper_soon.is_set()
             epaper_soon.clear()
+            if soon:
+                # Otherwise the old face is drawn, and the new one has to wait its ten seconds.
+                update_world()
+            signatures = display_signatures()
             forced = force_epaper_refresh.is_set()
             if forced:
                 force_epaper_refresh.clear()
@@ -5215,6 +5266,8 @@ async def display_task():
                 async with epaper_lock:
                     kind = await asyncio.to_thread(lambda: epaper_show(build_screen(), clean=forced))
                 plan.done(time.monotonic(), signatures, bool(kind))
+                if epaper_soon.is_set():        # something happened meanwhile
+                    continue
 
         except Exception as e:
             print(f"[EPD] refresh error: {e}")
@@ -5283,6 +5336,7 @@ def write_status_snapshot():
             "peak": round(audio.peak_level, 3),
             "music": audio.music,
             "music_notes": round(audio.music_notes, 1),
+            "howls": audio.howls,
             "music_dbfs": round(music_detector.level, 1) if music_detector else None,
             "talking_over_music": bool(audio.music and music_detector and music_detector.talking),
             "music_confidence": round(audio.music_confidence, 3),

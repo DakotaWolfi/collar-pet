@@ -18,6 +18,13 @@ GREETING_GAP = 20.0             # in a crowd, not everybody gets a greeting
 GREETING_SECONDS = 15.0
 THOUGHT_MINUTES = 5
 ATTENTION_GAP = 10.0            # pressing the button quickly counts once
+HOWL_SECONDS = 12.0
+PET_WINDOW = 45.0               # petting of this time counts together
+PETS_LOVELY, PETS_TOO_MUCH = 10, 30     # reports of the ESP32, one per 0.6 s of petting
+BOOP_SECONDS = 6.0
+BOOP_SPAM_COUNT, BOOP_SPAM_WINDOW = 7, 20.0
+PET_BREAK = 20.0                # then it needs a rest
+PACK_SECONDS = 45.0             # another howl within this time: a pack
 DRIFT_WAIT = (180.0, 420.0)
 DRIFT_LENGTH = (20.0, 40.0)
 
@@ -45,6 +52,13 @@ BORED = ("Is it snack time?", "Poke me. I dare you.", "I would chase a ball now.
 NIGHT = ("Late, isn't it?", "The moon is up. Awoo.", "Hackers never sleep.")
 MORNING = ("Good morning!", "Stretch... and go.")
 BONDED = ("You are my favourite.", "We make a good team.", "I trust you.")
+HOWLS = ("AWOOOOOO!", "Awoo! Awoo! AWOOOO!", "AWOOO! I hear you!")
+PACK = ("The pack is here! AWOOOO!", "AWOOO! Everybody howl!")
+SCRITCHES = ("Mmmh. Scritches.", "Left. No, right. Yes!", "Leg goes thump thump.")
+BOOPS = ("Boop!", "Hey! My nose!", "Boop received.", "*sneeze*")
+BOOP_SPAM = ("My nose is no button!", "Boop limit reached.")
+LOVES_PETTING = ("Never stop!", "Best paws in the world.", "Melting...")
+TOO_MUCH = ("Too many pets! My fur!", "Okay, okay! Break, please.", "Pet overload!")
 PETTED = ("That feels good.", "More, please.", "Right there. Yes.")
 
 # How long the ears hold one position, and which positions suit the mood.
@@ -81,6 +95,11 @@ class PetLife:
         self.last_attention = -math.inf
         self.reaction = ("", "", 0.0)          # mood, reason, until
         self.last_greeting = -math.inf
+        self.last_howl = -math.inf
+        self.pets = []
+        self.pet_break = -math.inf
+        self.boops = []
+        self.boop_break = -math.inf
         self.event_thought = ("", 0.0)         # text, until
         self.thought = ""
         self.thought_key = None
@@ -133,7 +152,51 @@ class PetLife:
         self.last_attention = now
         self._react("happy", "being petted", self.rng.choice(PETTED), now, 10.0 + 8.0 * self.bond)
 
+    def booped(self, now):
+        """One tap on the display. Returns True when there is something new to show."""
+        if now < max(self.boop_break, self.pet_break):
+            return False
+        self.boops = [t for t in self.boops if now - t < BOOP_SPAM_WINDOW] + [now]
+        if len(self.boops) >= BOOP_SPAM_COUNT:
+            self.boops = []
+            self.boop_break = now + 10.0
+            self._react("annoyed", "too many boops", self.rng.choice(BOOP_SPAM), now, 10.0)
+            return True
+        again = self.reacting(now)[1] == "booped"
+        if again:
+            self.reaction = ("startled", "booped", now + BOOP_SECONDS)
+            self.event_thought = (self.event_thought[0], now + BOOP_SECONDS)
+            return False
+        self._react("startled", "booped", self.rng.choice(BOOPS), now, BOOP_SECONDS)
+        return True
+
+    def petted(self, now, scritch=False):
+        """Somebody pets the collar itself. Returns True when there is something new to show."""
+        if now < self.pet_break:
+            return False
+        self.pets = [t for t in self.pets if now - t < PET_WINDOW] + [now]
+        if len(self.pets) >= PETS_TOO_MUCH:
+            self.pets = []
+            self.pet_break = now + PET_BREAK
+            self._react("overwhelmed", "too much petting", self.rng.choice(TOO_MUCH), now, 12.0)
+            return True
+        if now - self.last_attention >= ATTENTION_GAP:
+            self.attention_count += 1
+            self.last_attention = now
+        lovely = len(self.pets) >= PETS_LOVELY
+        reason = "loves petting" if lovely else "getting scritches" if scritch else "being petted"
+        seconds = 10.0 + 8.0 * self.bond
+        if self.reacting(now)[1] == reason:
+            # Same words, only longer: the e-paper does not have to follow every pat.
+            self.reaction = ("happy", reason, now + seconds)
+            self.event_thought = (self.event_thought[0], now + seconds)
+            return False
+        self._react("happy", reason, self.rng.choice(LOVES_PETTING if lovely else SCRITCHES if scritch else PETTED), now, seconds)
+        return True
+
     def calm(self):
+        self.pets = []
+        self.boops = []
         self.reaction = ("", "", 0.0)
         self.event_thought = ("", 0.0)
         self.drift_mood = ""
@@ -161,6 +224,15 @@ class PetLife:
         if self.reacting(now)[0]:
             return
         self._react(mood, reason, words, now, GREETING_SECONDS)
+
+    def howl(self, now):
+        """Somebody howls. Returns False while it still answers the howl before."""
+        again = now - self.last_howl
+        if again < HOWL_SECONDS:
+            return False
+        self.last_howl = now
+        self._react("happy", "howling", self.rng.choice(PACK if again < PACK_SECONDS else HOWLS), now, HOWL_SECONDS)
+        return True
 
     def talk(self, mood, now, seconds):
         """The mood of an answer. The words are on the answer screen."""
