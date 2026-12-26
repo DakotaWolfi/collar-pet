@@ -108,7 +108,7 @@ except Exception as _epaper_import_error:
 # Configuration
 # ---------------------------------------------------------------------------
 
-VERSION = "9.22.0-alive"
+VERSION = "9.22.1-alive"
 
 # Known-song matching
 SONG_DB_DIR = Path("/home/jenna/collarpet/songdb")
@@ -2915,6 +2915,11 @@ def apply_remote_pet_action(action: str):
         return
 
 
+# The microphone hears the purr: even tones, again and again, just like music.
+PURR_SECONDS = 1.2              # half a second of purring, the way there and the motor running down
+purr_until = -math.inf
+
+
 def feel_touch(kind, now, strength):
     """PAT, SCRITCH or BOOP on the collar itself, from the ESP32."""
     print(f"[TOUCH] {kind} {strength:.2f}g")
@@ -2929,6 +2934,8 @@ def feel_touch(kind, now, strength):
     # It purrs while it gets scritches, but not when it had enough. No buzz for pats and
     # boops: the sensor is deaf for knocks for a moment after each buzz.
     if kind == "SCRITCH" and now >= mind.life.pet_break:
+        global purr_until
+        purr_until = now + PURR_SECONDS
         asyncio.create_task(esp_send("HAPTIC PURR"))
 
 
@@ -4126,11 +4133,12 @@ def _process_audio_chunk(raw):
     level = _audio_norm_from_db(dbfs)
     peak_level = _audio_norm_from_db(peak_db, -50.0, -3.0)
 
-    music_detector.update(samples, dbfs)
-    if howl_detector is not None and howl_detector.update(samples, dbfs, music_detector.music):
-        audio.howls += 1
-    if howl_detector is not None and howl_detector.missed:
-        print(f"[HOWL] not a howl: {howl_detector.missed} music={music_detector.music}")
+    if time.monotonic() >= purr_until:      # while it purrs, both keep what they knew
+        music_detector.update(samples, dbfs)
+        if howl_detector is not None and howl_detector.update(samples, dbfs, music_detector.music):
+            audio.howls += 1
+        if howl_detector is not None and howl_detector.missed:
+            print(f"[HOWL] not a howl: {howl_detector.missed} music={music_detector.music}")
 
     # FFT-derived texture. Music tends to be sustained and structured, while
     # silence is inactive and many noises are comparatively spectrally flat.

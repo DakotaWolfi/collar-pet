@@ -382,7 +382,7 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
             phase = 2 * np.pi * np.cumsum(160 + 50 * np.sin(2 * np.pi * 1.7 * t)) / rate
             return sum(np.sin(k * phase) / k for k in range(1, 12))
 
-        def play(sound, dbfs):
+        def play(sound, dbfs, scritches=False):
             """Share of the time that counted as music."""
             if sound.any():
                 sound = sound / np.sqrt(np.mean(sound ** 2)) * 10 ** (dbfs / 20)
@@ -390,6 +390,10 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
             heard = []
             for i in range(sound.size // n):
                 clock[0] += n / rate
+                if scritches and i % 19 == 0:       # about every 0.6 s
+                    with mock.patch.object(cp, "esp_send", mock.Mock()), mock.patch.object(cp.asyncio, "create_task"), \
+                            mock.patch("builtins.print"), mock.patch.object(cp, "log_event"):
+                        cp.feel_touch("SCRITCH", clock[0], 0.8)
                 stereo = np.zeros((n, 2))
                 stereo[:, 0] = sound[i * n:(i + 1) * n]
                 with mock.patch.object(cp.time, "monotonic", return_value=clock[0]), mock.patch("builtins.print"), \
@@ -417,6 +421,21 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         song[4 * rate:5 * rate] = 0             # one silent second changes nothing
         self.assertEqual(play(song, -46), 1.0)
         self.assertGreater(cp._song_audio_frames, 5.5 * rate)       # enough for the song matcher
+
+        # Its own purr is no music, and does not hide music that is already playing.
+        self.addCleanup(setattr, cp, "purr_until", cp.purr_until)
+        self.addCleanup(cp.mind.life.calm)
+        cp.mind.life.pet_break = 0.0
+        buzz = (t % 0.6 < 0.46) * sum(np.sin(2 * np.pi * hz * t) for hz in (205, 410, 615, 820, 1025))
+        fresh()
+        self.assertGreater(play(buzz, -46), 0)              # that is what went wrong
+        fresh()
+        self.assertEqual(play(buzz, -46, scritches=True), 0)
+        self.assertEqual(cp.audio.howls, 0)
+        fresh()
+        play(melody(), -46)
+        self.assertEqual(play(melody() / 3 + buzz, -40, scritches=True), 1.0)
+        clock[0] += 60
 
         # Somebody talks over soft music: it stays music, and the talking is noticed.
         fresh()
